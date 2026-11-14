@@ -58,7 +58,7 @@ DONGLE_UDP_PORT = 58899
 LOCAL_TCP_PORT = 8899  # porta em que o dongle conecta de volta (fixa no firmware)
 CLOUD_RECOVERY_DELAY = 1.5
 
-__version__ = "1.6.0"
+__version__ = "1.6.1"
 
 log = logging.getLogger("inverter")
 
@@ -1503,7 +1503,12 @@ def main() -> int:
                     auto = d.get("automation")
                     suffix = ""
                     if auto is not None:
-                        suffix = "  -> equipamentos: %s" % (
+                        # Estes limiares sao `soc_on`/`soc_off` do devices.json e **nao**
+                        # tem relacao com as regras do painel, que sao quem age. O rotulo
+                        # antigo ("-> equipamentos: DESLIGAR") parecia uma ordem e fazia
+                        # crer que a regra de 22% estava desligando a maquina a 40%.
+                        suffix = "  -> soc_on/off %s/%s -> %s (sugestao, nao age)" % (
+                            auto["soc_on"], auto["soc_off"],
                             "LIGAR" if auto["should_run"] else "DESLIGAR")
                     log.info("%-14s %-9s SOC %3s%%  %5.1fV  %-8s%s",
                              name, d["protocol"], b.get("soc"), b.get("voltage", 0),

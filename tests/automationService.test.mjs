@@ -541,3 +541,118 @@ test('sem actionHosts nada muda (comportamento anterior)', async () => {
   assert.equal(mining.calls.length, 1, 'sem host configurado, a regra executa normalmente');
 });
 
+
+
+// --- Limiar: a faixa de histerese nao pode iniciar a acao ------------------------
+
+test('faixa de histerese nao inicia a acao: nada desliga acima do limite', async () => {
+  const power = new FakeExecutor();
+  // Regra do operador: desligar abaixo de 22%, ligar acima de 60%.
+  const { service } = await buildService({
+    rules: [powerRule({ activateBelow: 22, resumeAbove: 60 })],
+    devices: deviceWith(35),
+    executors: { ainode_power_off: power },
+  });
+
+  await service.tick();
+
+  assert.equal(power.calls.length, 1);
+  assert.equal(power.calls[0].target, 'inactive', 'SOC 35% nao pode desligar o ai-node');
+});
+
+test('histerese mantem desligado apenas o que a regra ja desligou', async () => {
+  const power = new FakeExecutor();
+  const { service, setDevices } = await buildService({
+    rules: [powerRule({ activateBelow: 22, resumeAbove: 60 })],
+    devices: deviceWith(20),
+    executors: { ainode_power_off: power },
+  });
+
+  await service.tick();
+  assert.equal(power.calls.at(-1).target, 'active');
+
+  setDevices(deviceWith(35));
+  await service.tick();
+  assert.equal(power.calls.at(-1).target, 'active', 'ja desligado: continua ate 60%');
+
+  setDevices(deviceWith(61));
+  await service.tick();
+  assert.equal(power.calls.at(-1).target, 'inactive', 'religa acima do limite de retomada');
+});
+
+test('tentativa que falhou nao deixa a intencao viva acima do limiar', async () => {
+  let clock = Date.parse('2026-10-30T12:00:00Z');
+  const power = new FakeExecutor();
+  power.failNext = true;
+  const { service, setDevices } = await buildService({
+    rules: [powerRule({ activateBelow: 22, resumeAbove: 60 })],
+    devices: deviceWith(20),
+    executors: { ainode_power_off: power },
+    now: () => clock,
+    errorBackoffSeconds: 0,
+  });
+
+  await service.tick();
+  assert.equal(power.calls.at(-1).target, 'active');
+  assert.equal((await service.getStatus())['r-power'].outcome, 'erro');
+
+  // A nuvem passou: o SOC voltou para 35% e o gatilho nao existe mais.
+  setDevices(deviceWith(35));
+  clock += 20_000;
+  await service.tick();
+
+  assert.equal(power.calls.at(-1).target, 'inactive', 'a falha nao autoriza desligar a 35%');
+  assert.equal((await service.getStatus())['r-power'].mode, 'inactive');
+});
+
+test('janela aberta nao desliga depois que o SOC volta para a faixa', async () => {
+  let clock = Date.parse('2026-10-30T12:00:00Z');
+  const power = new FakeExecutor();
+  const { service, setDevices } = await buildService({
+    rules: [powerRule({ activateBelow: 22, resumeAbove: 60, confirmSeconds: 120 })],
+    devices: deviceWith(20),
+    executors: { ainode_power_off: power },
+    now: () => clock,
+  });
+
+  await service.tick();
+  assert.equal(power.calls.length, 0, 'primeira leitura so abre a janela');
+  assert.equal((await service.getStatus())['r-power'].pending.target, 'active');
+
+  // O SOC reage e sobe para 35% — bem acima do limiar de 22%, ainda na faixa.
+  setDevices(deviceWith(35));
+  clock += 30_000;
+  await service.tick();
+  clock += 200_000;
+  await service.tick();
+
+  assert.ok(
+    power.calls.every((call) => call.target === 'inactive'),
+    'janela herdada nao pode desligar o ai-node a 35% com a regra em 22%',
+  );
+  assert.equal((await service.getStatus())['r-power'].mode, 'inactive');
+});
+
+test('janela gravada dias atras nao age sem esperar a confirmacao', async () => {
+  const power = new FakeExecutor();
+  const { service } = await buildService({
+    rules: [powerRule({ activateBelow: 22, resumeAbove: 60, confirmSeconds: 120 })],
+    devices: deviceWith(20),
+    executors: { ainode_power_off: power },
+    state: {
+      actions: {
+        'r-power': {
+          ruleId: 'r-power', action: 'ainode_power_off', mode: 'active', applied: false,
+          pending: { target: 'active', since: '2026-10-25T12:00:00.000Z' },
+          updatedAt: '2026-10-25T12:00:00.000Z',
+        },
+      },
+    },
+    now: () => Date.parse('2026-10-30T12:00:00Z'),
+  });
+
+  await service.tick();
+
+  assert.equal(power.calls.length, 0, 'janela de 5 dias atras nao desliga na hora');
+  assert.equal((await service.getStatus())['r-power'].outcome, 'confirmando');
+});

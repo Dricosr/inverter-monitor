@@ -3,7 +3,72 @@
 Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/)
 e versionamento [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.6.1] — 2026-11-14
+
+### Corrigido
+
+- **A regra de energia desligava o ai-node acima do limite configurado.** Sintoma
+  relatado: regra em `activateBelow: 22`, `resumeAbove: 60`, e o desligamento acontecendo
+  bem antes dos 22 %. A causa era a faixa de histerese:
+
+  ```js
+  // antes: reaproveitava o `mode` do ciclo anterior mesmo sem nada aplicado
+  else target = hold === 'active' ? 'active' : 'inactive';
+  ```
+
+  `mode` é a **intenção** gravada no ciclo anterior, não o estado em vigor. Duas
+  situações deixavam "desligar" vivo por toda a faixa de 22 % a 60 %: a janela de
+  confirmação aberta por uma passada curta abaixo do limite (registrada como
+  `mode: active`, `applied: false`) e uma tentativa de desligar que falhou. Bastava o SOC
+  voltar para 35 % e a janela terminar para o `systemctl poweroff` sair. Agora a faixa só
+  **mantém** o que já está aplicado:
+
+  ```js
+  else target = previous.mode === 'active' && previous.applied === true ? 'active' : 'inactive';
+  ```
+
+  Consequência: nenhuma ação **começa** dentro da faixa. Quem já foi desligado continua
+  desligado até `resumeAbove` (histerese preservada).
+- **Rótulos invertidos no formulário de regra.** Os campos tinham texto fixo
+  (`Ligar abaixo de` / `Desligar acima de`), que é o sentido das regras de mineração mas o
+  **oposto** da regra de energia — com 22 %/60 % o painel escrevia "abaixo de 22 % liga ·
+  a partir de 60 % desliga", exatamente ao contrário do que o executor faz. Os rótulos, a
+  prévia e a linha do card agora seguem a ação escolhida (`Desligar abaixo de` /
+  `Ligar acima de` para `ainode_power_off`).
+- **Janela de confirmação gravada podia agir sem esperar.** `pending: { target, since }`
+  fica em `data/automation-state.json` para sobreviver a um restart, mas nada checava se a
+  regra vinha sendo avaliada. Uma regra desativada com a janela aberta voltava dias depois
+  e, no primeiro ciclo, o `since` antigo já satisfazia `confirmSeconds` — o desligamento
+  saía sem os 120 s de confirmação. Agora a janela só vale se `updatedAt` for recente
+  (≤ 180 s); caso contrário a contagem recomeça.
+- **`owned` sumia quando o executor lançava.** O registro de erro zerava `owned`/`pausedAt`
+  e a regra perdia a posse da pausa que ela mesma criou; agora o registro preserva os
+  campos, como os demais caminhos.
+- **`-> equipamentos: LIGAR/DESLIGAR` no log do coletor parecia uma ordem.** Aquele
+  booleano vem de `soc_on`/`soc_off` do `devices.json` (60/45), não das regras do painel,
+  e nada age sobre ele — mas era a leitura natural de "a automação desligou a máquina a
+  35 % com a regra em 22 %". O log passou a imprimir a origem e o aviso:
+  `-> soc_on/off 60/45 -> DESLIGAR (sugestao, nao age)`.
+- **O vigia não reiniciava o coletor por código novo.** `scripts/watchdog.ps1` comparava o
+  código no disco apenas para o painel; para o coletor checava só porta e idade do
+  snapshot. Um `inverter_monitor.py` novo continuava fora do ar até o próximo reinício por
+  falha — foi assim que a correção do log acima ficou presa numa versão de 6 h antes.
+  Agora vale a mesma regra (`inverter_monitor.py`/`devices.json` mais novos que o
+  processo → reinicia).
+
+### Testes
+
+- `faixa de histerese nao inicia a acao: nada desliga acima do limite`
+- `janela aberta nao desliga depois que o SOC volta para a faixa` (reproduz o relato)
+- `tentativa que falhou nao deixa a intencao viva acima do limiar`
+- `histerese mantem desligado apenas o que a regra ja desligou`
+- `janela gravada dias atras nao age sem esperar a confirmacao`
+
+Verificado revertendo cada correção: os testes do relato e o da janela velha falham na
+lógica anterior.
+
 ## [1.6.0] — 2026-11-07
+
 
 ### Corrigido
 

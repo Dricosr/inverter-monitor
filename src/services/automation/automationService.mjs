@@ -138,11 +138,14 @@ export class AutomationService {
     const soc = reading.soc;
     const activateBelow = Number(rule.activateBelow);
     const resumeAbove = Number(rule.resumeAbove);
-    const hold = previous.mode;
     let target;
     if (soc < activateBelow) target = 'active';
     else if (soc >= resumeAbove) target = 'inactive';
-    else target = hold === 'active' ? 'active' : 'inactive';
+    // A faixa de histerese so **mantem** o que ja esta aplicado. Antes ela reaproveitava
+    // o `mode` do ciclo anterior mesmo sem nada aplicado, e assim uma passada curta
+    // abaixo do limiar — ou uma tentativa que falhou — deixava a intencao "desligar"
+    // viva por toda a faixa: o ai-node era desligado a 59% com a regra em 22%.
+    else target = previous.mode === 'active' && previous.applied === true ? 'active' : 'inactive';
 
     const confirmSeconds = Math.max(0, Math.floor(Number(rule.confirmSeconds) || 0));
     // Confirmacao so em transicao. Se o ciclo anterior ja deixou a acao no estado
@@ -153,7 +156,7 @@ export class AutomationService {
       && previous.applied === (target === 'active');
     const gate = advanceConfirmation({
       target,
-      pending: previous.pending ?? null,
+      pending: this.#freshPending(previous.pending, previous.updatedAt),
       now: this.now(),
       confirmSeconds: settled ? 0 : confirmSeconds,
     });
@@ -240,7 +243,13 @@ export class AutomationService {
         mode: target,
         soc,
         pending: null,
-        action: { changed: false, applied: previous.applied === true, detail: error.message },
+        action: {
+          changed: false,
+          applied: previous.applied === true,
+          owned: previous.owned === true,
+          pausedAt: previous.pausedAt ?? null,
+          detail: error.message,
+        },
         outcome: 'erro',
         failed: true,
       });
@@ -291,6 +300,21 @@ export class AutomationService {
     const elapsed = (this.now() - failedAt) / 1000;
     if (elapsed >= this.errorBackoffSeconds) return 0;
     return Math.ceil(this.errorBackoffSeconds - elapsed);
+  }
+
+  /**
+   * A janela de confirmacao so vale se a automacao vinha rodando aquela regra.
+   *
+   * `updatedAt` e reescrito a cada ciclo. Se estiver velho, a regra ficou fora do ar
+   * (desativada, host liberado, painel parado) e o `since` gravado nao representa mais
+   * uma espera em andamento — reaproveita-lo faria a acao agir na hora, sem confirmacao.
+   */
+  #freshPending(pending, updatedAt) {
+    if (!pending) return null;
+    const lastTick = Date.parse(updatedAt ?? '');
+    if (!Number.isFinite(lastTick)) return pending;
+    const limit = Math.max(180_000, this.pollMs * 6);
+    return this.now() - lastTick > limit ? null : pending;
   }
 
   async #releaseOrphans(rules) {

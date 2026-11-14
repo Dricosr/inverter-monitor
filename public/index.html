@@ -71,7 +71,7 @@
       </div>
       <div class="notice">
         <strong>Como funciona</strong>
-        <span>Abaixo do limite a ação liga; acima do limite de desligar ela volta ao normal. Entre os dois, fica como está.</span>
+        <span>Os dois limites de SOC têm o sentido da ação escolhida: no formulário, <em>Desligar abaixo de</em> / <em>Ligar acima de</em> para a regra de energia e <em>Reduzir abaixo de</em> / <em>Voltar ao máximo acima de</em> para as de mineração. Entre os dois limites a ação só é mantida — nada novo começa nessa faixa.</span>
       </div>
       <div id="rules" class="rules-list"></div>
     </section>
@@ -107,8 +107,8 @@
       </label>
       <div id="rule-hint" class="hint"></div>
       <div class="form-grid">
-        <label>Ligar abaixo de (%)<input id="rule-activate" type="number" min="0" max="100" required></label>
-        <label>Desligar acima de (%)<input id="rule-resume" type="number" min="0" max="100" required></label>
+        <label><span id="rule-activate-label">Gatilho abaixo de (%)</span><input id="rule-activate" type="number" min="0" max="100" required></label>
+        <label><span id="rule-resume-label">Retomada acima de (%)</span><input id="rule-resume" type="number" min="0" max="100" required></label>
         <label id="rule-intensity-field">Intensidade (% do máximo)<input id="rule-intensity" type="number" min="1" max="100"></label>
         <label id="rule-confirm-field">Confirmar por (segundos)
           <input id="rule-confirm" type="number" min="0" max="3600" step="10" placeholder="0 = age na hora">

@@ -308,6 +308,21 @@ Cada regra tem `activateBelow`, `resumeAbove` e `confirmSeconds` próprios, mais
 `desiredIntensity` — que hoje **só a EP2 usa** (threads do XMRig). Todos configuráveis
 pela interface (validação: 0–100 e `resumeAbove > activateBelow`).
 
+> **Os dois limites têm sentido oposto conforme a ação.** No formulário os rótulos mudam
+> junto com a ação escolhida, porque `activateBelow` é o limite que **liga** a ação:
+>
+> | Ação | `activateBelow` | `resumeAbove` |
+> | --- | --- | --- |
+> | `gate_pause` | pausar abaixo de | retomar acima de |
+> | `ep2_mining_reduce` | reduzir abaixo de | voltar ao máximo acima de |
+> | `ainode_mining_reduce` | parar abaixo de | liberar acima de |
+> | `ainode_power_off` | **desligar** abaixo de | **ligar** acima de |
+>
+> Na regra de energia, `activateBelow` **não** é o limite de religar: com 22 % / 60 % o
+> ai-node desliga abaixo de 22 % e só volta com 60 % ou mais. Entre os dois valores não
+> acontece nada (histerese).
+
+
 > A regra da EP2 tem alcance diferente das demais: `ep2_mining_reduce` é a única que
 > **executa** um comando (reinicia o XMRig com `--threads=N`). No ai-node o monitor apenas
 > **pede** — quem decide a cota é o Gate.
@@ -381,9 +396,12 @@ inversor que pisca não podem desligar uma máquina.
 | Alvo muda (ligar ↔ desligar) | recomeça a contagem |
 | Ação já está no estado pedido | não confirma de novo: apenas realinha (`alinhada`) |
 | Comando falhou | espera `errorBackoffSeconds` (120 s) antes de tentar outra vez |
+| Regra ficou fora do ar (desativada, painel parado) | a janela antiga é descartada e a contagem recomeça |
 
 A janela fica em `data/automation-state.json` (`pending: { target, since }`), então um
-restart do painel no meio da espera não reinicia a contagem nem a antecipa.
+restart do painel no meio da espera não reinicia a contagem nem a antecipa. Ela só é
+aceita se o registro da regra tiver sido atualizado nos últimos 180 s — um `since` de
+dias atrás dispararia a ação no primeiro ciclo, sem confirmação nenhuma.
 
 ### Ciclo de vida
 
@@ -392,7 +410,7 @@ O executor roda a cada 10 s (`DASHBOARD_POLL_MS`) e segue sempre o mesmo contrat
 | Situação | O que acontece |
 | --- | --- |
 | SOC abaixo de `activateBelow` | aplica a ação (pausa/reduz/desliga) |
-| SOC entre os dois limites | mantém o último alvo (histerese), sem alternar |
+| SOC entre os dois limites | **mantém** o alvo só se a ação já estiver aplicada; se nada foi aplicado, não começa nada |
 | SOC acima de `resumeAbove` | libera (retoma/restaura o máximo/religa) |
 | SOC indisponível, **do cache** ou de snapshot velho | não mexe em nada, cancela a confirmação e mantém o estado aplicado |
 | host desligado por outra regra (ex.: ai-node) | fica `Bloqueada` — consequência, não falha: nada é tentado e o chip não conta como erro |
@@ -553,10 +571,16 @@ fixo no roteador evita ter de editar o arquivo.
 
 `soc_on`/`soc_off` são **opcionais e independentes das regras do painel**: eles só
 publicam um booleano de conveniência (`automation.should_run`) e aparecem no log do
-coletor como `-> equipamentos: LIGAR/DESLIGAR`. Servem para quem consome `/status` direto
-(ex.: um script que liga/desliga as cargas do escritório). **Nenhuma ação do painel usa
-esses valores** — as regras do painel vivem em `data/dashboard.json` e são editáveis na
-interface. Se não usar esse gancho, pode apagar as duas chaves.
+coletor como `-> soc_on/off 60/45 -> LIGAR | DESLIGAR (sugestao, nao age)`. Servem para
+quem consome `/status` direto (ex.: um script que liga/desliga as cargas do escritório).
+**Nenhuma ação do painel usa esses valores** — as regras do painel vivem em
+`data/dashboard.json` e são editáveis na interface. Se não usar esse gancho, pode apagar
+as duas chaves.
+
+> O rótulo antigo era `-> equipamentos: DESLIGAR`, que parecia uma ordem de desligamento e
+> usava 60/45 enquanto a regra do painel dizia 22 %. Se o log mostrar `DESLIGAR` com o SOC
+> em 35 %, é **este** booleano herdado do `devices.json` — não a regra do painel.
+
 
 `"pn"` é opcional e serve apenas para exibição: **nenhum comando local devolve o PN**,
 então ele é informado aqui com o mesmo valor que o app do fabricante mostra. O SN, quando
@@ -832,6 +856,7 @@ Registrado a cada **2 minutos**, ele vigia **coletor e painel**:
 | --- | --- | --- |
 | porta 8080 não escuta | coletor | o processo morreu (inclusive com código 0) |
 | snapshot parado há mais de 180 s | coletor | o processo vive, mas travou num ciclo (dongle mudo) |
+| `inverter_monitor.py` ou `devices.json` mais novos que o processo | coletor | está rodando **código anterior ao do disco** |
 | porta 3071 não escuta | painel | o node do painel morreu |
 | `src/`, `public/` ou `package.json` mais novos que o processo | painel | está rodando **código anterior ao do disco** |
 
@@ -841,6 +866,11 @@ tarefa marcada como `Running`, e `deploy\install-ui.ps1` "reiniciava" sem efeito
 painel seguia com o código de 01/11. O vigia resolve os dois: encerra o **PID dono da
 porta** antes de subir a nova instância e reinicia quando o código no disco é mais novo que
 o processo.
+
+> A checagem de código do **coletor** entrou na 1.6.1: até então só o painel era
+> comparado, e um `inverter_monitor.py` novo podia ficar dias sem entrar no ar (foi o que
+> aconteceu ao corrigir a regra de energia — a versão em execução era de 6 h antes).
+
 
 O que aconteceu fica em `data/watchdog.log`; o que o coletor fez fica em
 `data/collector.log` (rotativo, 1 MB × 3). Nada é registrado enquanto está tudo bem.
@@ -941,6 +971,8 @@ executores falsos, sem tocar no Gate, no SSH ou no XMRig.
 | Valor em cinza com `sem atualização há N s` | O campo não veio neste ciclo e está sendo reaproveitado | Esperado — é o último valor válido; a próxima leitura boa volta a deixá-lo branco |
 | Nota com idade grande que não diminui | O campo não volta a ser lido (registrador instável) | Veja `cache.fields` em `/status`; a idade é contada desde a última leitura real daquele campo |
 | Regra em `Bloqueada` | O host da ação foi desligado por outra regra | Esperado — volta a agir quando o host religar |
+| Regra de energia agiu **acima** do limite (desligou a 35 % com a regra em 22 %) | Faixa de histerese herdava a intenção "desligar" de um ciclo anterior, mesmo sem nada aplicado — uma passada rápida abaixo do limiar (ou uma tentativa que falhou) deixava a ordem viva até `resumeAbove` | Corrigido na 1.6.1: a faixa só **mantém** o que já está aplicado. Se voltar, veja `mode`/`applied` da regra em `data/automation-state.json` |
+| `DESLIGAR` no `collector.log` com o SOC acima da regra | É o booleano herdado `automation.should_run` (`soc_on`/`soc_off` do `devices.json`), que não age | Ignore ou apague as chaves `soc_on`/`soc_off`; a regra do painel vive em `data/dashboard.json` |
 | **Janela do `pwsh.exe` visível** | A tarefa foi registrada como `Interactive` (sessão 1); `-WindowStyle Hidden` não resolve | Re-registre com `-Principal … -LogonType S4U` (ou rode `deploy\install-collector.ps1` de novo) |
 | Diálogo não fecha ao clicar `Cancelar` | Corrigido na 1.4.1 (era `submit`, barrado pela validação) | Recarregue com `Ctrl+F5` para pegar o `app.js` novo |
 | `bloco 277+29 veio truncado` | O dongle devolveu menos registradores que o pedido | Passageiro na maioria dos casos; a leitura é repetida e, se persistir, o card mostra o último valor em cinza |

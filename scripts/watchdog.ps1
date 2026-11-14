@@ -104,10 +104,24 @@ try {
     # ------------------------------------------------------------------ coletor
     $age = Get-SnapshotAgeSeconds
     $collectorUp = Test-Listening $CollectorPort
-    if (-not ($collectorUp -and $null -ne $age -and $age -le $MaxAgeSeconds)) {
+    # Coletor de pe, mas carregado de uma versao anterior do codigo: sem esta checagem um
+    # `inverter_monitor.py` novo so entrava no ar no proximo reinicio por falha.
+    $collectorStale = $false
+    if ($collectorUp) {
+        $collectorCode = Get-CodeStamp @('inverter_monitor.py', 'devices.json')
+        $collectorOwner = Get-PortOwner $CollectorPort
+        $collectorStarted = (Get-Process -Id $collectorOwner -ErrorAction SilentlyContinue).StartTime
+        if ($collectorCode -and $collectorStarted -and $collectorCode -gt $collectorStarted.ToUniversalTime()) {
+            Write-Log ("coletor rodando codigo anterior ao do disco (processo de " +
+                "$($collectorStarted.ToString('yyyy-MM-dd HH:mm')), codigo de " +
+                "$($collectorCode.ToString('yyyy-MM-dd HH:mm'))) - reiniciando") 'WARN'
+            $collectorStale = $true
+        }
+    }
+    if ($collectorStale -or -not ($collectorUp -and $null -ne $age -and $age -le $MaxAgeSeconds)) {
         if (-not $collectorUp) {
             Write-Log "coletor nao responde na porta $CollectorPort - reiniciando" 'WARN'
-        } else {
+        } elseif (-not $collectorStale) {
             $show = if ($null -eq $age) { 'sem snapshot' } else { '{0:N0}s de atraso' -f $age }
             Write-Log "coletor vivo mas parado ($show) - reiniciando" 'WARN'
         }

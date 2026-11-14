@@ -48,23 +48,58 @@ const PROTOCOL_LABELS = {
 const ACTION_HINTS = {
   gate_pause: {
     target: 'Gate',
+    activateLabel: 'Pausar abaixo de (%)',
+    resumeLabel: 'Retomar acima de (%)',
+    activateVerb: 'pausa',
+    resumeVerb: 'retoma',
     text: 'Pausa a fila do Gate. O job em execução termina; nenhum novo começa até o SOC subir.',
   },
   ep2_mining_reduce: {
     target: 'EP2',
+    activateLabel: 'Reduzir abaixo de (%)',
+    resumeLabel: 'Voltar ao máximo acima de (%)',
+    activateVerb: 'reduz',
+    resumeVerb: 'volta ao máximo',
     text: 'Reinicia o XMRig da EP2 com menos threads, na intensidade escolhida abaixo.',
   },
   ainode_mining_reduce: {
     target: 'ai-node',
+    activateLabel: 'Parar abaixo de (%)',
+    resumeLabel: 'Liberar acima de (%)',
+    activateVerb: 'para',
+    resumeVerb: 'libera',
     text: 'Pede ao Gate para parar a mineração do ai-node; ao subir o SOC, pede para liberar. '
       + 'Quem decide é o Gate — com a IA rodando, a mineração fica parada mesmo com bateria sobrando.',
   },
   ainode_power_off: {
     target: 'ai-node',
+    activateLabel: 'Desligar abaixo de (%)',
+    resumeLabel: 'Ligar acima de (%)',
+    activateVerb: 'desliga',
+    resumeVerb: 'liga',
     text: 'Desliga o ai-node (que hospeda o Gate) e religa por Wake-on-LAN quando o SOC subir. '
       + 'Só age com leitura fresca e depois do tempo de confirmação.',
   },
 };
+
+// Os dois campos de SOC tem sentido oposto conforme a acao: para as regras de
+// mineracao o primeiro limite e o que liga a reducao, mas para a regra de energia ele
+// e o que desliga a maquina. Rótulo fixo ("Ligar abaixo de") fazia o operador inverter
+// os limites e culpar a automacao depois.
+const DEFAULT_RANGE = {
+  activateLabel: 'Gatilho abaixo de (%)',
+  resumeLabel: 'Retomada acima de (%)',
+  activateVerb: 'age',
+  resumeVerb: 'volta',
+};
+
+function ruleRange(action) {
+  return ACTION_HINTS[action] ?? DEFAULT_RANGE;
+}
+
+function cap(text) {
+  return text ? text.charAt(0).toUpperCase() + text.slice(1) : text;
+}
 
 document.querySelectorAll('.nav-item').forEach((button) => {
   button.addEventListener('click', () => {
@@ -617,7 +652,7 @@ function renderRules(dashboard) {
             <h3>${escapeHtml(rule.name)}</h3>
             <span class="chip chip--muted">${escapeHtml(actionTarget(rule.action))}</span>
           </div>
-          <p class="rule-range">Liga abaixo de <strong>${rule.activateBelow}%</strong> · desliga acima de <strong>${rule.resumeAbove}%</strong>${Number(rule.confirmSeconds) > 0 ? ` · confirma por <strong>${rule.confirmSeconds}s</strong>` : ''}</p>
+          <p class="rule-range">${escapeHtml(cap(ruleRange(rule.action).activateVerb))} abaixo de <strong>${rule.activateBelow}%</strong> · ${escapeHtml(ruleRange(rule.action).resumeVerb)} acima de <strong>${rule.resumeAbove}%</strong>${Number(rule.confirmSeconds) > 0 ? ` · confirma por <strong>${rule.confirmSeconds}s</strong>` : ''}</p>
         </div>
         <div class="rule-status">
           <span class="chip chip--${status.tone}">${escapeHtml(status.label)}</span>
@@ -857,7 +892,10 @@ function openRule(id) {
 function syncRuleDialog() {
   const action = document.querySelector('#rule-action').value;
   const hint = ACTION_HINTS[action];
+  const range = ruleRange(action);
   elements.ruleHint.innerHTML = `<span class="chip chip--muted">${escapeHtml(hint.target)}</span><p>${escapeHtml(hint.text)}</p>`;
+  document.querySelector('#rule-activate-label').textContent = range.activateLabel;
+  document.querySelector('#rule-resume-label').textContent = range.resumeLabel;
 
   // A intensidade só vale para a EP2 (threads do XMRig). A mineração do ai-node virou
   // pedido binário ao Gate (parar/liberar), então o campo sai de cena para não prometer
@@ -876,8 +914,8 @@ function syncRuleDialog() {
   elements.rulePreview.classList.toggle('invalid', !valid);
   const wait = confirm > 0 ? ` Depois de ${confirm}s mantendo a condição, age.` : '';
   elements.rulePreview.textContent = valid
-    ? `Abaixo de ${activate}% liga · entre ${activate}% e ${resume}% mantém · a partir de ${resume}% desliga.${wait}`
-    : 'O limite de desligar precisa ser maior que o de ligar.';
+    ? `Abaixo de ${activate}% ${range.activateVerb} · entre ${activate}% e ${resume}% mantém · a partir de ${resume}% ${range.resumeVerb}.${wait}`
+    : 'O limite de retomada precisa ser maior que o de gatilho.';
 }
 
 async function saveRule(event) {
@@ -904,7 +942,7 @@ async function saveRule(event) {
     return showRuleError('Informe os dois limites de SOC.');
   }
   if (rule.resumeAbove <= rule.activateBelow) {
-    return showRuleError('O limite de desligar precisa ser maior que o de ligar.');
+    return showRuleError('O limite de retomada precisa ser maior que o de gatilho.');
   }
 
   try {
