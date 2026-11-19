@@ -370,8 +370,36 @@ Por isso ela é a mais conservadora das quatro.
 | Antes de desligar | roda `ethtool -s enp8s0 wol g` e **lê de volta**; se não confirmar `Wake-on: g`, **não desliga nada** |
 | Desligar | `systemctl poweroff` via SSH; o fim da conexão é o esperado |
 | Confirmar | espera a porta 22 fechar (até 120 s) antes de dar a ação como aplicada |
-| Religar | 3 pacotes mágicos UDP em broadcast para o MAC `00:e0:27:42:70:5b`, depois espera até 240 s o host voltar |
-| Se não voltar | erro explícito: `confira o Wake-on-LAN na BIOS/UEFI` |
+| Religar | 3 pacotes mágicos UDP em broadcast para o MAC `00:e0:27:42:70:5b`, **sem bloquear o ciclo** (ver abaixo) |
+| Se não voltar | depois de 180 s de campanha: `confira o Wake-on-LAN na BIOS/UEFI e se a maquina recebeu energia` |
+
+**O WOL é rearmado enquanto a máquina está de pé** (a cada 10 min, custa dois `ssh`). Isso
+não é zelo: o armamento antigo só acontecia dentro do `poweroff`, então uma máquina
+desligada **por fora** da automação (botão, queda de energia, outro operador) ficava com o
+NIC surdo — e a regra continuava mandando pacotes para o vazio. Se o rearmamento falhar, o
+card mostra `ATENCAO: Wake-on-LAN nao confirmado em enp8s0`.
+
+> Desligar pelo botão **não** é a mesma coisa que desligar pela regra: quem desliga por
+> fora pode deixar a placa sem WOL, e aí só um toque no botão traz a máquina de volta. É
+> por isso que o rearmamento periódico existe.
+
+### A subida não segura o ciclo
+
+`apply('inactive')` **envia o pacote e volta**. Antes ele esperava até 180 s dentro do
+ciclo, e nesse tempo nenhuma outra regra era avaliada: o painel congelava em
+`confirma em 10s` e o Gate, a EP2 e a mineração ficavam sem decisão. Agora a campanha é
+um estado:
+
+| Campo do registro | Significado |
+| --- | --- |
+| `wakingSince` | quando a campanha começou (sobrevive a restart do painel) |
+| `wolSentAt` | último pacote enviado |
+| `outcome: religando` | chip **Religando** no card, com o tempo decorrido |
+
+O pacote é reenviado a cada **60 s** enquanto a campanha durar (sem inundar a rede) e a
+campanha é encerrada — com erro explícito — quando passa de **180 s** sem a porta 22
+responder. Depois do erro a próxima tentativa recomeça do zero.
+
 
 > O ai-node também hospeda o Gate. Desligá-lo derruba `/v1/status` e `/v1/mining` junto —
 > o painel mostra o Gate como `Sem resposta` enquanto a máquina estiver fora. O
@@ -420,6 +448,15 @@ O executor roda a cada 10 s (`DASHBOARD_POLL_MS`) e segue sempre o mesmo contrat
 
 O estado fica em `data/automation-state.json` e é hidratado no restart: uma ação aplicada
 antes de reiniciar o serviço continua aplicada e é liberada no momento certo.
+
+O **histórico** fica em `data/automation.log` (uma linha por mudança de estado ou falha):
+o painel roda como tarefa agendada e o `console` dele não vai para lugar nenhum, então sem
+esse arquivo não há como responder depois *por que a máquina não religou*.
+
+```powershell
+Get-Content data\automation.log -Tail 20
+# 2026-11-19T13:13:42Z ainode-power-low-battery [ainode_power_off] religando -> erro · inactive · 64% · Wake-on-LAN enviado mas o ai-node nao voltou em 180s
+```
 
 > **Somente leitura confiável decide.** A automação usa `device.online`, o snapshot do
 > coletor (máximo 120 s) e o carimbo de cada campo: um SOC que veio do cache **nunca**
@@ -592,7 +629,8 @@ Variáveis de ambiente do painel: `PORT` (3071), `HOST`, `INVERTER_COLLECTOR_URL
 `INVERTER_STALE_AFTER_SECONDS` (120 — acima disso o snapshot inteiro é "velho"),
 `DASHBOARD_POLL_MS` (10000), `GATE_BASE_URL`, `EP2_XMRIG_URL`, `EP2_XMRIG_CONFIG`,
 `EP2_XMRIG_TOKEN`, `EP2_MINING_BASE_THREADS` (30), `AUTOMATION_ENABLED` (true),
-`AUTOMATION_STATE_FILE`.
+`AUTOMATION_STATE_FILE`, `AUTOMATION_LOG` (`data/automation.log` — o histórico que o
+`console` da tarefa agendada não guarda).
 
 Variáveis do ai-node (usadas pela ação `ainode_power_off`):
 
@@ -878,6 +916,7 @@ O que aconteceu fica em `data/watchdog.log`; o que o coletor fez fica em
 ```powershell
 Get-Content data\watchdog.log -Tail 10      # reinícios automáticos
 Get-Content data\collector.log -Tail 20     # ciclos, erros e encerramentos
+Get-Content data\automation.log -Tail 20    # por que a automação agiu (ou não)
 ```
 
 > Ao mexer no código, não é preciso reiniciar nada à mão: em até 2 minutos o vigia percebe
@@ -971,6 +1010,10 @@ executores falsos, sem tocar no Gate, no SSH ou no XMRig.
 | Valor em cinza com `sem atualização há N s` | O campo não veio neste ciclo e está sendo reaproveitado | Esperado — é o último valor válido; a próxima leitura boa volta a deixá-lo branco |
 | Nota com idade grande que não diminui | O campo não volta a ser lido (registrador instável) | Veja `cache.fields` em `/status`; a idade é contada desde a última leitura real daquele campo |
 | Regra em `Bloqueada` | O host da ação foi desligado por outra regra | Esperado — volta a agir quando o host religar |
+| Regra em **`Religando`** por minutos | A campanha de WOL está ativa: pacote a cada 60 s, desiste em 180 s | Se repetir, o NIC não está acordando — veja os dois itens abaixo |
+| `Wake-on-LAN enviado mas o ai-node nao voltou em 180s` | O pacote sai (medido: 6 rodadas, 2 MACs, portas 9 e 7, broadcast dirigido e limitado, sem erro de socket) mas o host não aparece | A placa perdeu o armamento — típico de desligamento **por fora** da automação ou de falta de energia. Ligue no botão e confira na BIOS: *Wake on LAN* / *ErP* desligado |
+| `ai-node ja estava desligado (fora da automacao)` | A máquina já estava fora quando a regra mandou desligar | A automação **não assume a posse** desse desligamento e não consegue garantir o WOL dele |
+| `ATENCAO: Wake-on-LAN nao confirmado em enp8s0` | `ethtool` não confirmou `Wake-on: g` | Enquanto isso durar, o próximo desligamento é sem volta. Rode `ssh ai-node 'sudo -n ethtool enp8s0'` |
 | Regra de energia agiu **acima** do limite (desligou a 35 % com a regra em 22 %) | Faixa de histerese herdava a intenção "desligar" de um ciclo anterior, mesmo sem nada aplicado — uma passada rápida abaixo do limiar (ou uma tentativa que falhou) deixava a ordem viva até `resumeAbove` | Corrigido na 1.6.1: a faixa só **mantém** o que já está aplicado. Se voltar, veja `mode`/`applied` da regra em `data/automation-state.json` |
 | `DESLIGAR` no `collector.log` com o SOC acima da regra | É o booleano herdado `automation.should_run` (`soc_on`/`soc_off` do `devices.json`), que não age | Ignore ou apague as chaves `soc_on`/`soc_off`; a regra do painel vive em `data/dashboard.json` |
 | **Janela do `pwsh.exe` visível** | A tarefa foi registrada como `Interactive` (sessão 1); `-WindowStyle Hidden` não resolve | Re-registre com `-Principal … -LogonType S4U` (ou rode `deploy\install-collector.ps1` de novo) |

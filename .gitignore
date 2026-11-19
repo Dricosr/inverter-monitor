@@ -5,6 +5,7 @@ data/latest.json
 data/dashboard.json
 data/intents.json
 data/automation-state.json
+data/automation.log
 data/*.corrupt-*
 data/*.tmp
 node_modules/

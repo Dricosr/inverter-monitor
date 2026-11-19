@@ -27,6 +27,11 @@ function tcpReachable(address, port = 22, timeoutMs = 2_500) {
  * maquina so volta com alguem apertando o botao. Por isso `desligar` **confirma o
  * armamento do WOL antes** e, se nao conseguir confirmar, nao desliga nada — falhar
  * sem desligar e aceitavel, desligar sem poder religar nao e.
+ *
+ * Religar nao bloqueia: o pacote e enviado e o metodo volta na hora. Quem acompanha a
+ * subida sao os ciclos seguintes, que releem a porta 22. Antes `apply` segurava o ciclo
+ * inteiro por ate 180 s, e nesse tempo **nenhuma outra regra era avaliada** — o painel
+ * congelava mostrando "confirma em 10s" para sempre.
  */
 export class AiNodePowerActionExecutor {
   constructor({
@@ -40,8 +45,11 @@ export class AiNodePowerActionExecutor {
     sendWol = sendMagicPacket,
     isReachable = () => tcpReachable(address),
     sleep = wait,
+    now = () => Date.now(),
     poweroffTimeoutMs = 90_000,
     bootTimeoutMs = 180_000,
+    wolRetryMs = 60_000,
+    armEveryMs = 600_000,
     pollMs = 3_000,
   } = {}) {
     this.host = host;
@@ -54,19 +62,24 @@ export class AiNodePowerActionExecutor {
     this.sendWol = sendWol;
     this.isReachable = isReachable;
     this.sleep = sleep;
+    this.now = now;
     this.poweroffTimeoutMs = poweroffTimeoutMs;
     this.bootTimeoutMs = bootTimeoutMs;
+    this.wolRetryMs = wolRetryMs;
+    this.armEveryMs = armEveryMs;
     this.pollMs = pollMs;
+    this.lastArmedAt = 0;
   }
 
   /**
    * `active` = desligar (SOC baixo), `inactive` = religar (SOC recuperado).
    *
-   * Desligar custa caro: o Gate roda no mesmo host. Ligar e o caminho de volta.
+   * `context.previous` e o registro persistido da regra: a campanha de wake usa
+   * `wakingSince`/`wolSentAt` de la, entao ela sobrevive a um restart do painel.
    */
-  async apply(target) {
+  async apply(target, _desiredIntensity, context = {}) {
     if (target === 'active') return this.#powerOff();
-    return this.#powerOn();
+    return this.#powerOn(context?.previous ?? {});
   }
 
   async #powerOff() {
@@ -74,9 +87,13 @@ export class AiNodePowerActionExecutor {
       throw new Error('Wake-on-LAN nao configurado: nao desligo o ai-node sem poder religa-lo');
     }
     if (!(await this.isReachable())) {
+      // Desligado fora da automacao (botao, queda de energia, outro operador). Marcar
+      // como "applied" e correto — a maquina esta desligada —, mas assumir a POSSE nao:
+      // nao armamos o WOL, entao nao ha garantia de que ela volte. Era exatamente isto
+      // que deixava a regra achando que podia religar uma maquina que perdeu o WOL.
       return {
-        changed: false, applied: true, owned: true,
-        detail: 'ai-node ja estava desligado',
+        changed: false, applied: true, owned: false, adopted: true,
+        detail: 'ai-node ja estava desligado (fora da automacao) · Wake-on-LAN nao foi armado por mim',
       };
     }
 
@@ -99,9 +116,47 @@ export class AiNodePowerActionExecutor {
     };
   }
 
-  async #powerOn() {
+  async #powerOn(previous = {}) {
     if (await this.isReachable()) {
-      return { changed: false, applied: false, owned: false, detail: 'ai-node ja estava ligado' };
+      const wasWaking = Boolean(previous.wakingSince);
+      // O host esta de pe: e a hora de (re)armar o WOL. Sem isto o armamento so existia
+      // dentro do `poweroff` — uma maquina desligada por fora (botao, queda de energia)
+      // ficava sem caminho de volta, e a regra seguia tentando acordar um NIC surdo.
+      const arm = await this.#ensureArmed();
+      const warning = arm.attempted && !arm.armed
+        ? ` · ATENCAO: Wake-on-LAN nao confirmado em ${this.iface} (a maquina nao podera ser religada sozinha)`
+        : '';
+      let detail;
+      if (wasWaking) detail = `ai-node religou por Wake-on-LAN${arm.armed ? ` (WOL rearmado em ${this.iface})` : ''}${warning}`;
+      else if (arm.armed) detail = `ai-node ja estava ligado (WOL rearmado em ${this.iface})`;
+      else detail = `ai-node ja estava ligado${warning}`;
+      return {
+        changed: wasWaking, applied: false, owned: false, waking: false,
+        wakingSince: null, wolSentAt: null,
+        wolArmed: arm.armed ? true : previous.wolArmed ?? null,
+        detail,
+      };
+    }
+
+    const now = this.now();
+    const since = Date.parse(previous.wakingSince ?? '');
+    const sentAt = Date.parse(previous.wolSentAt ?? '');
+    if (Number.isFinite(since) && now - since >= this.bootTimeoutMs) {
+      throw new Error(
+        `Wake-on-LAN enviado mas o ai-node nao voltou em `
+        + `${Math.round(this.bootTimeoutMs / 1000)}s · confira o Wake-on-LAN na BIOS/UEFI `
+        + 'e se a maquina recebeu energia');
+    }
+
+    // A campanha ja esta em andamento: nao inunda a rede, so acompanha.
+    if (Number.isFinite(sentAt) && now - sentAt < this.wolRetryMs) {
+      const waited = Math.round((now - (Number.isFinite(since) ? since : now)) / 1000);
+      return {
+        changed: false, applied: false, owned: false, waking: true,
+        wakingSince: new Date(Number.isFinite(since) ? since : now).toISOString(),
+        wolSentAt: previous.wolSentAt ?? null,
+        detail: `aguardando o ai-node subir (${waited}s de ${Math.round(this.bootTimeoutMs / 1000)}s)`,
+      };
     }
 
     const result = await this.sendWol({
@@ -111,16 +166,20 @@ export class AiNodePowerActionExecutor {
       throw new Error('nao foi possivel enviar o pacote do Wake-on-LAN');
     }
 
-    const up = await this.#waitFor(() => this.isReachable(), this.bootTimeoutMs);
-    if (!up) {
-      throw new Error(
-        `Wake-on-LAN enviado (${result.sent}x) mas o ai-node nao voltou em `
-        + `${Math.round(this.bootTimeoutMs / 1000)}s · confira o Wake-on-LAN na BIOS/UEFI`);
-    }
     return {
-      changed: true, applied: false, owned: false,
-      detail: 'ai-node religado por Wake-on-LAN',
+      changed: false, applied: false, owned: false, waking: true,
+      wakingSince: new Date(Number.isFinite(since) ? since : now).toISOString(),
+      wolSentAt: new Date(now).toISOString(),
+      detail: `Wake-on-LAN enviado (${result.sent}x) · aguardando o host subir`,
     };
+  }
+
+  /** Rearma o WOL no maximo a cada `armEveryMs` (cada armamento custa 2 SSH). */
+  async #ensureArmed() {
+    if (this.now() - this.lastArmedAt < this.armEveryMs) return { attempted: false, armed: false };
+    const armed = await this.#armWakeOnLan();
+    if (armed) this.lastArmedAt = this.now();
+    return { attempted: true, armed };
   }
 
   /** Liga o WOL na placa e **le de volta** para confirmar. */
@@ -131,8 +190,8 @@ export class AiNodePowerActionExecutor {
   }
 
   async #waitFor(predicate, timeoutMs) {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
+    const deadline = this.now() + timeoutMs;
+    while (this.now() < deadline) {
       if (await predicate()) return true;
       await this.sleep(this.pollMs);
     }

@@ -24,6 +24,7 @@ export const config = {
   ep2XmrigToken: process.env.EP2_XMRIG_TOKEN || '',
   automationEnabled: (process.env.AUTOMATION_ENABLED ?? 'true').toLowerCase() !== 'false',
   automationStateFile: process.env.AUTOMATION_STATE_FILE || path.join(rootDir, 'data', 'automation-state.json'),
+  automationLogFile: process.env.AUTOMATION_LOG || path.join(rootDir, 'data', 'automation.log'),
   ep2MiningBaseThreads: Number(process.env.EP2_MINING_BASE_THREADS || 30),
   aiNode: {
     host: process.env.AINODE_HOST || 'ai-node',

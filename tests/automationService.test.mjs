@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { AutomationService } from '../src/services/automation/automationService.mjs';
@@ -30,7 +30,7 @@ class FakeExecutor {
   }
 }
 
-async function buildService({ rules, devices, state, executors, now, errorBackoffSeconds, actionHosts }) {
+async function buildService({ rules, devices, state, executors, now, errorBackoffSeconds, actionHosts, logFile }) {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'automation-test-'));
   const stateFile = path.join(directory, 'state.json');
   if (state) await writeFile(stateFile, JSON.stringify(state), 'utf8');
@@ -39,6 +39,7 @@ async function buildService({ rules, devices, state, executors, now, errorBackof
   const service = new AutomationService({
     enabled: true,
     stateFile,
+    logFile,
     executors,
     actionHosts,
     rulesProvider: async () => currentRules,
@@ -48,6 +49,7 @@ async function buildService({ rules, devices, state, executors, now, errorBackof
   });
   return {
     service,
+    directory,
     setDevices: (value) => { currentDevices = value; },
     setRules: (value) => { currentRules = value; },
   };
@@ -655,4 +657,139 @@ test('janela gravada dias atras nao age sem esperar a confirmacao', async () => 
 
   assert.equal(power.calls.length, 0, 'janela de 5 dias atras nao desliga na hora');
   assert.equal((await service.getStatus())['r-power'].outcome, 'confirmando');
+});
+
+// --- Wake-on-LAN: campanha rastreavel e sem bloquear o ciclo ---------------------
+
+/** Executor que imita o de energia: waking ate o host subir. */
+class WakeExecutor {
+  constructor({ upAt = Infinity } = {}) {
+    this.calls = [];
+    this.upAt = upAt;
+    this.clocks = [];
+  }
+
+  async apply(target, _intensity, context = {}) {
+    const previous = context.previous ?? {};
+    this.calls.push({ target, previous });
+    if (target === 'active') {
+      return { changed: true, applied: true, owned: true, detail: 'ai-node desligado' };
+    }
+    if (this.calls.length >= this.upAt) {
+      return {
+        changed: Boolean(previous.wakingSince), applied: false, owned: false,
+        waking: false, wakingSince: null, wolSentAt: null,
+        detail: 'ai-node religou por Wake-on-LAN',
+      };
+    }
+    return {
+      changed: false, applied: false, owned: false, waking: true,
+      wakingSince: previous.wakingSince ?? new Date(Date.parse('2026-11-19T12:00:00Z')).toISOString(),
+      wolSentAt: new Date(Date.parse('2026-11-19T12:00:00Z')).toISOString(),
+      detail: 'Wake-on-LAN enviado (3x) · aguardando o host subir',
+    };
+  }
+}
+
+test('campanha de wake fica no registro e nao reabre a confirmacao a cada ciclo', async () => {
+  let clock = Date.parse('2026-11-19T12:00:00Z');
+  const power = new WakeExecutor({ upAt: 3 });
+  const { service } = await buildService({
+    rules: [powerRule({ activateBelow: 22, resumeAbove: 60, confirmSeconds: 0 })],
+    devices: deviceWith(70),
+    executors: { ainode_power_off: power },
+    now: () => clock,
+  });
+
+  await service.tick();
+  let status = (await service.getStatus())['r-power'];
+  assert.equal(status.outcome, 'religando');
+  assert.ok(status.wakingSince, 'a campanha precisa sobreviver entre ciclos');
+  assert.ok(status.wolSentAt);
+
+  // O proximo ciclo volta a chamar o executor direto, sem nova janela de 120s.
+  clock += 10_000;
+  await service.tick();
+  assert.equal(power.calls.length, 2, 'sem reabrir janela de confirmacao');
+  assert.equal(power.calls[1].previous.wakingSince, status.wakingSince, 'o executor ve a campanha');
+
+  clock += 10_000;
+  await service.tick();
+  status = (await service.getStatus())['r-power'];
+  assert.equal(status.outcome, 'aplicada');
+  assert.equal(status.applied, false);
+  assert.equal(status.wakingSince, null, 'campanha encerrada quando o host sobe');
+});
+
+test('falha no wake limpa a campanha para o proximo ciclo comecar do zero', async () => {
+  let clock = Date.parse('2026-11-19T12:00:00Z');
+  const power = new FakeExecutor();
+  power.failNext = false;
+  const { service } = await buildService({
+    rules: [powerRule({ activateBelow: 22, resumeAbove: 60, confirmSeconds: 0 })],
+    devices: deviceWith(70),
+    executors: { ainode_power_off: power },
+    now: () => clock,
+  });
+
+  // Primeiro ciclo "religando", segundo explode (host nao voltou a tempo).
+  power.apply = async (target, _i, context = {}) => {
+    power.calls.push({ target, previous: context.previous ?? null });
+    if (power.calls.length === 1) {
+      return {
+        changed: false, applied: false, waking: true,
+        wakingSince: '2026-11-19T12:00:00.000Z', wolSentAt: '2026-11-19T12:00:00.000Z',
+        detail: 'Wake-on-LAN enviado',
+      };
+    }
+    throw new Error('Wake-on-LAN enviado mas o ai-node nao voltou em 180s · confira a BIOS/UEFI');
+  };
+
+  await service.tick();
+  assert.ok((await service.getStatus())['r-power'].wakingSince);
+
+  clock += 10_000;
+  await service.tick();
+  const status = (await service.getStatus())['r-power'];
+  assert.equal(status.outcome, 'erro');
+  assert.equal(status.wakingSince, null, 'sem campanha velha pendurada: a proxima tentativa recomeca');
+  assert.match(status.detail.detail, /BIOS/);
+});
+
+test('log da automacao registra a transicao, inclusive o motivo da falha', async () => {
+  const power = new FakeExecutor();
+  power.failNext = true;
+  const logFile = path.join(os.tmpdir(), `automation-log-${Date.now()}.log`);
+  const { service } = await buildService({
+    rules: [powerRule()],
+    devices: deviceWith(20),
+    executors: { ainode_power_off: power },
+    logFile,
+  });
+
+  await service.tick();
+  const lines = (await readFile(logFile, 'utf8')).trim().split('\n');
+  assert.ok(lines.some((line) => line.includes('r-power') && line.includes('-> erro')),
+    'sem log nao da para responder depois por que a maquina nao voltou');
+  assert.ok(lines.some((line) => line.includes('falha simulada')));
+  await rm(logFile, { force: true });
+});
+
+test('host em campanha de wake continua bloqueando as regras dependentes', async () => {
+  const power = new WakeExecutor();
+  const mining = new FakeExecutor();
+  const { service } = await buildService({
+    rules: [powerRule({ activateBelow: 22, resumeAbove: 60, confirmSeconds: 0 }), miningRule()],
+    devices: deviceWith(70),
+    executors: { ainode_power_off: power, ainode_mining_reduce: mining },
+    actionHosts: { ainode_power_off: 'ai-node', ainode_mining_reduce: 'ai-node' },
+  });
+
+  await service.tick();
+
+  assert.equal(power.calls.length, 1);
+  assert.equal(mining.calls.length, 0, 'a maquina ainda esta desligada durante a campanha');
+  const status = await service.getStatus();
+  assert.equal(status['r-power'].outcome, 'religando');
+  assert.equal(status['r-mining'].outcome, 'bloqueada');
 });

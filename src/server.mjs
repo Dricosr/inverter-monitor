@@ -9,6 +9,7 @@ const app = express();
 const automationService = createAutomationService({
   enabled: config.automationEnabled,
   stateFile: config.automationStateFile,
+  logFile: config.automationLogFile,
   dashboardFile: config.dashboardFile,
   devicesFile: config.devicesFile,
   snapshotFile: config.snapshotFile,

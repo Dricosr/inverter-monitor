@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import { appendFile } from 'node:fs/promises';
 import { StatusNormalizer } from '../../domain/statusNormalizer.mjs';
 import { parseJsonSafe } from '../../domain/jsonSafe.mjs';
 import { advanceConfirmation } from '../../domain/confirmationGate.mjs';
@@ -16,6 +17,7 @@ export class AutomationService {
   constructor({
     enabled = true,
     stateFile,
+    logFile = null,
     dashboardFile,
     devicesFile,
     snapshotFile,
@@ -36,6 +38,7 @@ export class AutomationService {
     now = () => Date.now(),
   }) {
     this.enabled = enabled;
+    this.logFile = logFile;
     this.dashboardFile = dashboardFile;
     this.devicesFile = devicesFile;
     this.snapshotFile = snapshotFile;
@@ -151,9 +154,14 @@ export class AutomationService {
     // Confirmacao so em transicao. Se o ciclo anterior ja deixou a acao no estado
     // pedido (`alinhada`/`aplicada`), esperar de novo so gera ruido — era o que fazia
     // a regra reabrir a janela a cada 2 minutos com a maquina ja desligada.
-    const settled = (previous.outcome === 'aplicada' || previous.outcome === 'alinhada')
+    // `religando` conta como acao em andamento: quem ritma as tentativas de Wake-on-LAN
+    // e o proprio executor, nao uma nova janela de confirmacao a cada 2 minutos.
+    const acting = previous.outcome === 'aplicada'
+      || previous.outcome === 'alinhada'
+      || previous.outcome === 'religando';
+    const settled = acting
       && previous.mode === target
-      && previous.applied === (target === 'active');
+      && (previous.applied === (target === 'active') || previous.outcome === 'religando');
     const gate = advanceConfirmation({
       target,
       pending: this.#freshPending(previous.pending, previous.updatedAt),
@@ -235,10 +243,15 @@ export class AutomationService {
         soc,
         pending: null,
         action,
-        outcome: action.conflict ? 'conflito' : action.changed ? 'aplicada' : 'alinhada',
+        outcome: action.conflict
+          ? 'conflito'
+          : action.waking
+            ? 'religando'
+            : action.changed ? 'aplicada' : 'alinhada',
       });
     } catch (error) {
       console.error(`[automation] ${rule.id}: ${error.message}`);
+      this.#log(`${rule.id}: falha ao ${target === 'active' ? 'aplicar' : 'liberar'} · ${error.message}`);
       this.#record(rule, {
         mode: target,
         soc,
@@ -249,6 +262,9 @@ export class AutomationService {
           owned: previous.owned === true,
           pausedAt: previous.pausedAt ?? null,
           detail: error.message,
+          // A campanha de wake terminou sem resposta: o proximo ciclo comeca do zero.
+          wakingSince: null,
+          wolSentAt: null,
         },
         outcome: 'erro',
         failed: true,
@@ -286,8 +302,16 @@ export class AutomationService {
    */
   #trackHost(rule, host, action) {
     if (!host || rule.action !== 'ainode_power_off') return;
-    if (action?.applied === true) {
-      this.hosts[host] = { down: true, byRule: rule.id, byName: rule.name ?? rule.id };
+    // `waking` conta como host fora: a maquina ainda esta desligada (so pedimos que
+    // suba). Sem isto as regras que vivem nela tentariam o Gate a cada 10 s durante a
+    // campanha e pintariam a tela de falha por uma consequencia esperada.
+    if (action?.applied === true || action?.waking === true) {
+      this.hosts[host] = {
+        down: true,
+        waking: action.waking === true,
+        byRule: rule.id,
+        byName: rule.name ?? rule.id,
+      };
     } else {
       delete this.hosts[host];
     }
@@ -394,7 +418,35 @@ export class AutomationService {
     if (failed) record.failedAt = new Date(this.now()).toISOString();
     else if (keepFailedAt && previous.failedAt) record.failedAt = previous.failedAt;
     if (outcome === 'aplicada' || outcome === 'alinhada') delete record.failedAt;
+    // A campanha de wake (wakingSince/wolSentAt) atravessa as janelas de confirmacao e
+    // os reinicios do painel; so e limpa quando o executor devolve `null`.
+    if (action.wakingSince !== undefined) record.wakingSince = action.wakingSince;
+    if (action.wolSentAt !== undefined) record.wolSentAt = action.wolSentAt;
+    this.#logTransition(rule, previous, record);
     this.status[rule.id] = record;
+  }
+
+  /**
+   * Historico do que a automacao fez, em `data/automation.log`.
+   *
+   * O painel roda como tarefa agendada e o `console` dele nao vai para lugar nenhum: sem
+   * este arquivo e impossivel responder "por que a maquina nao religou?" depois do fato.
+   */
+  #log(message) {
+    if (!this.logFile) return;
+    const line = `${new Date(this.now()).toISOString()} ${message}\n`;
+    appendFile(this.logFile, line).catch(() => {});
+  }
+
+  #logTransition(rule, previous, record) {
+    if (!this.logFile) return;
+    if (previous.outcome === record.outcome && previous.mode === record.mode
+      && previous.detail?.detail === record.detail?.detail) {
+      return;
+    }
+    const soc = Number.isFinite(record.soc) ? `${Math.round(record.soc)}%` : 'sem SOC';
+    this.#log(`${rule.id} [${record.action}] ${previous.outcome ?? 'inicio'} -> ${record.outcome}`
+      + ` · ${record.mode} · ${soc} · ${record.detail?.detail ?? ''}`);
   }
 
   async #saveStatus() {

@@ -694,6 +694,15 @@ function ruleState(rule, execution, source) {
       title,
     };
   }
+  // Campanha de Wake-on-LAN em andamento: o host esta fora e o pacote ja foi enviado.
+  if (execution?.outcome === 'religando') {
+    return {
+      tone: 'warn',
+      label: 'Religando',
+      note: detail || `${where} · Wake-on-LAN enviado, aguardando o host subir`,
+      title,
+    };
+  }
   // Leitura velha/ausente: a automacao para de propósito em vez de decidir no escuro.
   if (execution?.outcome === 'sem_leitura') {
     return {

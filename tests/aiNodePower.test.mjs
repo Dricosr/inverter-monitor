@@ -52,7 +52,7 @@ test('envia varias vezes e nao explode se o socket falhar', async () => {
   assert.equal(failing.sent, 0);
 });
 
-function executor({ up = false, wolStatus = 'Wake-on: g', reachableSequence = null } = {}) {
+function executor({ up = false, wolStatus = 'Wake-on: g', reachableSequence = null, now = null, previous = null, bootTimeoutMs = 50 } = {}) {
   const calls = [];
   const reachability = reachableSequence ? [...reachableSequence] : null;
   const instance = new AiNodePowerActionExecutor({
@@ -74,10 +74,12 @@ function executor({ up = false, wolStatus = 'Wake-on: g', reachableSequence = nu
       return up;
     },
     sleep: async () => {},
+    now: now ?? (() => Date.now()),
     pollMs: 1,
     poweroffTimeoutMs: 50,
-    bootTimeoutMs: 50,
+    bootTimeoutMs,
   });
+  instance.context = { previous };
   return { instance, calls };
 }
 
@@ -98,30 +100,90 @@ test('sem Wake-on-LAN confirmado, nao desliga nada', async () => {
     'desligar sem volta garantida nao pode acontecer');
 });
 
-test('desligar quando ja esta desligado nao faz nada', async () => {
+test('desligar quando ja esta desligado nao assume a posse do desligamento', async () => {
   const { instance, calls } = executor({ up: false });
   const result = await instance.apply('active');
   assert.equal(result.changed, false);
   assert.equal(result.applied, true);
+  assert.equal(result.owned, false, 'nao fui eu que desliguei: o WOL nao foi armado por mim');
+  assert.equal(result.adopted, true);
+  assert.match(result.detail, /fora da automacao/);
   assert.equal(calls.length, 0, 'nem chega a rodar SSH');
 });
 
-test('religar manda o pacote e espera o host voltar', async () => {
-  const { instance } = executor({ reachableSequence: [false, false, false, true] });
+test('religar manda o pacote e devolve na hora, sem segurar o ciclo', async () => {
+  const { instance } = executor({ up: false });
+  const started = Date.now();
   const result = await instance.apply('inactive');
-  assert.equal(result.changed, true);
+  assert.ok(Date.now() - started < 1000, 'apply nao pode bloquear esperando o boot');
   assert.equal(result.applied, false);
-  assert.match(result.detail, /Wake-on-LAN/);
+  assert.equal(result.waking, true);
+  assert.match(result.detail, /Wake-on-LAN enviado/);
+  assert.ok(result.wakingSince, 'a campanha precisa ser rastreavel entre ciclos');
+  assert.ok(result.wolSentAt);
 });
 
-test('religar quando ja esta ligado nao manda pacote', async () => {
-  const { instance } = executor({ up: true });
-  const result = await instance.apply('inactive');
+test('religar quando ja esta ligado nao manda pacote, mas rearma o WOL', async () => {
+  const { instance, calls } = executor({ up: true });
+  const result = await instance.apply('inactive', null, { previous: {} });
   assert.equal(result.changed, false);
+  assert.equal(result.waking, false);
   assert.match(result.detail, /ja estava ligado/);
+  assert.ok(calls.some((command) => command.includes('ethtool -s enp8s0 wol g')),
+    'armar so no poweroff deixava a maquina sem volta quando desligada por fora');
+});
+
+test('wake em andamento nao inunda a rede: respeita o intervalo entre pacotes', async () => {
+  let clock = Date.parse('2026-11-19T12:00:00Z');
+  const { instance } = executor({ up: false, now: () => clock, bootTimeoutMs: 180_000 });
+  const first = await instance.apply('inactive', null, { previous: {} });
+  assert.equal(first.waking, true);
+
+  clock += 10_000;
+  const second = await instance.apply('inactive', null, {
+    previous: { wakingSince: first.wakingSince, wolSentAt: first.wolSentAt },
+  });
+  assert.equal(second.waking, true);
+  assert.equal(second.wolSentAt, first.wolSentAt, 'nao reenvia antes de 60s');
+  assert.match(second.detail, /aguardando o ai-node subir/);
+
+  clock += 60_000;
+  const third = await instance.apply('inactive', null, {
+    previous: { wakingSince: first.wakingSince, wolSentAt: second.wolSentAt },
+  });
+  assert.notEqual(third.wolSentAt, second.wolSentAt, 'depois do intervalo reenvia');
 });
 
 test('host que nao volta avisa que o WOL pode estar desligado na BIOS', async () => {
-  const { instance } = executor({ up: false });
-  await assert.rejects(() => instance.apply('inactive'), /BIOS\/UEFI/);
+  let clock = Date.parse('2026-11-19T12:00:00Z');
+  const { instance } = executor({ up: false, now: () => clock });
+  const previous = { wakingSince: '2026-11-19T11:55:00.000Z', wolSentAt: '2026-11-19T11:56:00.000Z' };
+  await assert.rejects(() => instance.apply('inactive', null, { previous }), /BIOS\/UEFI/);
+});
+
+test('host que sobe durante a campanha conta como religado', async () => {
+  let clock = Date.parse('2026-11-19T12:00:00Z');
+  const { instance } = executor({ up: true, now: () => clock });
+  const result = await instance.apply('inactive', null, {
+    previous: { wakingSince: '2026-11-19T11:59:00.000Z', wolSentAt: '2026-11-19T11:59:00.000Z' },
+  });
+  assert.equal(result.changed, true, 'estava em campanha e apareceu: religou');
+  assert.equal(result.waking, false);
+  assert.equal(result.wakingSince, null, 'campanha encerrada');
+  assert.match(result.detail, /religou por Wake-on-LAN/);
+});
+
+test('armamento do WOL que falha aparece no painel em vez de passar em silencio', async () => {
+  const { instance } = executor({ up: true, wolStatus: 'Wake-on: d' });
+  const result = await instance.apply('inactive', null, { previous: {} });
+  assert.equal(result.waking, false);
+  assert.match(result.detail, /Wake-on-LAN nao confirmado/,
+    'maquina ligada sem WOL armado e uma armadilha: o proximo desligamento nao volta');
+});
+
+test('armamento bem-sucedido nao polui o texto', async () => {
+  const { instance } = executor({ up: true });
+  const result = await instance.apply('inactive', null, { previous: {} });
+  assert.doesNotMatch(result.detail, /ATENCAO/);
+  assert.match(result.detail, /WOL rearmado/);
 });

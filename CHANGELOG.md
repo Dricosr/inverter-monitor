@@ -3,6 +3,52 @@
 Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/)
 e versionamento [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.6.2] — 2026-11-19
+
+### Corrigido
+
+- **A automação não religava o ai-node — e o motivo estava no código.** Três defeitos
+  encadeados, todos medidos em produção:
+
+  1. **Desligamento de fora era adotado como se fosse nosso, sem armar o WOL.** Quando o
+     executor encontrava a máquina já desligada, voltava `applied: true, owned: true` na
+     primeira linha, **antes** do `ethtool -s enp8s0 wol g`. Resultado: a regra passava a
+     achar que tinha um desligamento sob controle cujo caminho de volta nunca foi armado.
+     Agora devolve `owned: false` + `adopted: true` e o detalhe diz
+     `ai-node ja estava desligado (fora da automacao) · Wake-on-LAN nao foi armado por mim`.
+  2. **O WOL só era armado dentro do `poweroff`.** Uma máquina desligada por botão, queda
+     de energia ou outro operador perdia o armamento e ficava surda — e a regra seguia
+     mandando pacotes. Agora, **enquanto o host está de pé**, o armamento é refeito a cada
+     10 min (2 `ssh`), e a falha aparece no card
+     (`ATENCAO: Wake-on-LAN nao confirmado em enp8s0`).
+  3. **Religar travava o ciclo inteiro por até 180 s.** `apply('inactive')` esperava o host
+     subir dentro do `tick`; nesse intervalo **nenhuma outra regra era avaliada** e o
+     painel exibia `confirma em 10s` congelado por minutos — foi exatamente o que apareceu
+     na investigação (`automation-state.json` sem escrita por 5 min e 10 s). Agora `apply`
+     **envia e volta**, e a subida é uma campanha com estado persistido.
+
+- **A campanha de wake agora é rastreável.** O registro guarda `wakingSince` e `wolSentAt`;
+  o card mostra o chip **Religando** com o tempo decorrido; o pacote é reenviado a cada
+  60 s (em vez de depender de uma nova janela de confirmação de 2 min) e a campanha
+  termina em erro explícito depois de 180 s, limpando o estado para a próxima tentativa.
+  Uma nova janela de confirmação **não** é aberta a cada ciclo enquanto a campanha corre.
+- **`data/automation.log`**: histórico de cada mudança de estado e de cada falha da
+  automação. Antes o painel só escrevia em `console` — e ele roda como tarefa agendada, com
+  a saída descartada. Sem isso não há como responder *depois* por que a máquina não subiu.
+
+### Não resolvido por software
+
+- **O Wake-on-LAN não acorda esta máquina.** Medido em 19/11/2026: pacotes de 102 bytes
+  enviados sem erro de socket a partir da interface certa (`192.168.18.131`), em 6 rodadas,
+  para **dois** MACs candidatos (`…70:5b` configurado e `…70:5a`, visto no ARP em `.159`),
+  nas portas **9 e 7**, e para o broadcast dirigido (`192.168.18.255`) **e** o limitado
+  (`255.255.255.255`). A máquina não apareceu em nenhum momento; varredura da `/24` mostrou
+  9 hosts vivos, sem `.150` nem `.159`; sem ARP; o BMC de `.200` também não responde. O
+  firewall do Windows está no padrão (saída não bloqueada) e não há firewall de terceiros.
+  Conclusão: o NIC não está acordando — armamento perdido por desligamento externo, ou
+  ausência de 5VSB. **Requer ação física** (botão de power) e, para não repetir, conferir
+  na BIOS/UEFI: *Wake on LAN* habilitado e *ErP/EuP* desabilitado.
+
 ## [1.6.1] — 2026-11-14
 
 ### Corrigido
