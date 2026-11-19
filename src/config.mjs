@@ -29,8 +29,11 @@ export const config = {
   aiNode: {
     host: process.env.AINODE_HOST || 'ai-node',
     address: process.env.AINODE_ADDRESS || '192.168.18.150',
-    mac: process.env.AINODE_MAC || '00:e0:27:42:70:5b',
-    iface: process.env.AINODE_IFACE || 'enp8s0',
+    // Fallback apenas: a placa e o MAC corretos sao descobertos por SSH enquanto a
+    // maquina esta de pe (a rota ate o proprio endereco escolhe o NIC com cabo). Isto
+    // aqui e o que sobra quando o painel reinicia com a maquina ja desligada.
+    mac: process.env.AINODE_MAC || '00:e0:27:42:70:5a',
+    iface: process.env.AINODE_IFACE || 'enp7s0',
     broadcast: process.env.AINODE_BROADCAST || '192.168.18.255',
     wolPort: numberFromEnv('AINODE_WOL_PORT', 9),
   },

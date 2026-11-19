@@ -367,17 +367,40 @@ Por isso ela é a mais conservadora das quatro.
 | Peça | Como funciona |
 | --- | --- |
 | Gatilho | SOC abaixo de `activateBelow` por `confirmSeconds` **seguidos** |
-| Antes de desligar | roda `ethtool -s enp8s0 wol g` e **lê de volta**; se não confirmar `Wake-on: g`, **não desliga nada** |
+| Antes de desligar | descobre a placa pelo endereço, roda `ethtool -s <placa> wol g` e **lê de volta**; sem `Wake-on: g` **e** carrier, **não desliga nada** |
 | Desligar | `systemctl poweroff` via SSH; o fim da conexão é o esperado |
 | Confirmar | espera a porta 22 fechar (até 120 s) antes de dar a ação como aplicada |
-| Religar | 3 pacotes mágicos UDP em broadcast para o MAC `00:e0:27:42:70:5b`, **sem bloquear o ciclo** (ver abaixo) |
+| Religar | 3 pacotes mágicos UDP em broadcast para o MAC **da placa com cabo**, **sem bloquear o ciclo** (ver abaixo) |
 | Se não voltar | depois de 180 s de campanha: `confira o Wake-on-LAN na BIOS/UEFI e se a maquina recebeu energia` |
 
 **O WOL é rearmado enquanto a máquina está de pé** (a cada 10 min, custa dois `ssh`). Isso
 não é zelo: o armamento antigo só acontecia dentro do `poweroff`, então uma máquina
 desligada **por fora** da automação (botão, queda de energia, outro operador) ficava com o
 NIC surdo — e a regra continuava mandando pacotes para o vazio. Se o rearmamento falhar, o
-card mostra `ATENCAO: Wake-on-LAN nao confirmado em enp8s0`.
+card mostra `ATENCAO: Wake-on-LAN nao confirmado`.
+
+#### A placa certa é descoberta, não configurada
+
+Antes de armar, o painel descobre **em qual interface está o endereço que ele usa**
+(`ip -o addr show`, casando o IP) e lê o MAC em `/sys/class/net/<dev>/address`. Isso não é
+preciosismo: em 19/11/2026 a máquina tinha duas placas e o código estava fixo na errada.
+
+| Interface | Carrier | Endereço | MAC | `Wake-on` |
+| --- | --- | --- | --- | --- |
+| `enp7s0` | **cabo** | **192.168.18.150** | **00:e0:27:42:70:5a** | armado → `g` |
+| `enp8s0` | sem cabo | — | 00:e0:27:42:70:5b | `g` (inútil) |
+
+`ethtool` confirmava `Wake-on: g`, o desligamento era liberado e nenhum pacote podia
+chegar — o PHY daquela placa não tem link. Depois da correção: máquina de pé **62 s** após
+o pacote, e o ciclo desligar+religar pela própria regra em **57 s**.
+
+> Armadilha: `ip route get <próprio IP>` responde `dev lo` (tabela local), então a
+> descoberta casa pelo endereço, não pela rota. E placa **sem carrier** não conta como
+> armada, mesmo com `Wake-on: g`.
+
+`AINODE_IFACE` e `AINODE_MAC` são apenas fallback (painel reiniciado com a máquina já
+desligada); o par descoberto fica no registro (`wolIface`/`wolMac`).
+
 
 > Desligar pelo botão **não** é a mesma coisa que desligar pela regra: quem desliga por
 > fora pode deixar a placa sem WOL, e aí só um toque no botão traz a máquina de volta. É
@@ -494,7 +517,8 @@ diferença é corrigida no ciclo seguinte.
 Invoke-RestMethod http://192.168.18.150:3070/v1/status | Select-Object -ExpandProperty gate
 Invoke-RestMethod http://127.0.0.1:18092/2/backends | ConvertTo-Json -Depth 4   # threads reais
 Invoke-RestMethod http://192.168.18.150:3070/v1/mining | Select-Object -ExpandProperty governor
-ssh ai-node 'sudo -n ethtool enp8s0 | grep Wake-on'                           # WOL armado?
+ssh ai-node 'ip -o addr show | grep 192.168.18.150'                            # qual placa tem o IP?
+ssh ai-node 'sudo -n ethtool enp7s0 | grep Wake-on'                           # WOL armado?
 
 # o que a automação decidiu/aplicou
 Invoke-RestMethod http://127.0.0.1:3071/api/dashboard | Select-Object -ExpandProperty execution
@@ -517,10 +541,10 @@ verdade, e o Gate cai junto):
 
 ```powershell
 # desliga agora, sem passar pela regra
-ssh ai-node 'sudo -n ethtool -s enp8s0 wol g; sudo -n ethtool enp8s0 | grep Wake-on; sudo -n systemctl poweroff'
+ssh ai-node 'sudo -n ethtool -s enp7s0 wol g; sudo -n ethtool enp7s0 | grep Wake-on; sudo -n systemctl poweroff'
 
 # e religa de outro terminal
-$mac = '00-e0-27-42-70-5b'   # 3 pacotes magicos em broadcast
+$mac = '00-e0-27-42-70-5a'   # 3 pacotes magicos em broadcast (MAC da placa com cabo)
 0..2 | ForEach-Object {
   $b = [byte[]](,0xFF * 6) + (([byte[]]($mac -split '-')) * 16)
   (New-Object System.Net.Sockets.UdpClient).Send($b, $b.Length, '192.168.18.255', 9) | Out-Null
@@ -638,8 +662,8 @@ Variáveis do ai-node (usadas pela ação `ainode_power_off`):
 | --- | --- | --- |
 | `AINODE_HOST` | `ai-node` | alias SSH usado nos comandos |
 | `AINODE_ADDRESS` | `192.168.18.150` | usado para saber se a máquina está de pé (porta 22) |
-| `AINODE_MAC` | `00:e0:27:42:70:5b` | MAC do Wake-on-LAN |
-| `AINODE_IFACE` | `enp8s0` | interface onde o WOL é armado |
+| `AINODE_MAC` | `00:e0:27:42:70:5a` | MAC do Wake-on-LAN — **fallback**: o painel descobre o MAC da placa com cabo |
+| `AINODE_IFACE` | `enp7s0` | interface onde o WOL é armado — **fallback**: a placa é descoberta pelo endereço |
 | `AINODE_BROADCAST` | `192.168.18.255` | endereço do pacote mágico |
 | `AINODE_WOL_PORT` | `9` | porta UDP do pacote mágico |
 
@@ -1013,7 +1037,7 @@ executores falsos, sem tocar no Gate, no SSH ou no XMRig.
 | Regra em **`Religando`** por minutos | A campanha de WOL está ativa: pacote a cada 60 s, desiste em 180 s | Se repetir, o NIC não está acordando — veja os dois itens abaixo |
 | `Wake-on-LAN enviado mas o ai-node nao voltou em 180s` | O pacote sai (medido: 6 rodadas, 2 MACs, portas 9 e 7, broadcast dirigido e limitado, sem erro de socket) mas o host não aparece | A placa perdeu o armamento — típico de desligamento **por fora** da automação ou de falta de energia. Ligue no botão e confira na BIOS: *Wake on LAN* / *ErP* desligado |
 | `ai-node ja estava desligado (fora da automacao)` | A máquina já estava fora quando a regra mandou desligar | A automação **não assume a posse** desse desligamento e não consegue garantir o WOL dele |
-| `ATENCAO: Wake-on-LAN nao confirmado em enp8s0` | `ethtool` não confirmou `Wake-on: g` | Enquanto isso durar, o próximo desligamento é sem volta. Rode `ssh ai-node 'sudo -n ethtool enp8s0'` |
+| `ATENCAO: Wake-on-LAN nao confirmado` | `ethtool` não confirmou `Wake-on: g` **ou** a placa está sem carrier | Enquanto durar, o próximo desligamento é sem volta. Confira a placa que tem o IP |
 | Regra de energia agiu **acima** do limite (desligou a 35 % com a regra em 22 %) | Faixa de histerese herdava a intenção "desligar" de um ciclo anterior, mesmo sem nada aplicado — uma passada rápida abaixo do limiar (ou uma tentativa que falhou) deixava a ordem viva até `resumeAbove` | Corrigido na 1.6.1: a faixa só **mantém** o que já está aplicado. Se voltar, veja `mode`/`applied` da regra em `data/automation-state.json` |
 | `DESLIGAR` no `collector.log` com o SOC acima da regra | É o booleano herdado `automation.should_run` (`soc_on`/`soc_off` do `devices.json`), que não age | Ignore ou apague as chaves `soc_on`/`soc_off`; a regra do painel vive em `data/dashboard.json` |
 | **Janela do `pwsh.exe` visível** | A tarefa foi registrada como `Interactive` (sessão 1); `-WindowStyle Hidden` não resolve | Re-registre com `-Principal … -LogonType S4U` (ou rode `deploy\install-collector.ps1` de novo) |
@@ -1089,6 +1113,9 @@ executores falsos, sem tocar no Gate, no SSH ou no XMRig.
 ## Licença
 
 MIT — veja [LICENSE](LICENSE).
+
+
+
 
 
 

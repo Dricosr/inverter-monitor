@@ -59,7 +59,7 @@ export class AutomationService {
         token: ep2XmrigToken,
       }),
       ainode_mining_reduce: new AiNodeMiningActionExecutor(gateUrl),
-      ainode_power_off: new AiNodePowerActionExecutor(aiNode),
+      ainode_power_off: new AiNodePowerActionExecutor({ ...aiNode, log: (message) => this.#log(message) }),
     };
     this.rulesProvider = rulesProvider ?? (async () => {
       const settings = JSON.parse(await readFile(this.dashboardFile, 'utf8'));
@@ -422,6 +422,11 @@ export class AutomationService {
     // os reinicios do painel; so e limpa quando o executor devolve `null`.
     if (action.wakingSince !== undefined) record.wakingSince = action.wakingSince;
     if (action.wolSentAt !== undefined) record.wolSentAt = action.wolSentAt;
+    // A placa/MAC descobertas enquanto o host estava de pe ficam no registro: com a
+    // maquina desligada nao ha SSH para descobrir de novo, e um restart do painel nao
+    // pode deixar a campanha de wake apontando para o MAC errado.
+    if (action.wolIface !== undefined) record.wolIface = action.wolIface;
+    if (action.wolMac !== undefined) record.wolMac = action.wolMac;
     this.#logTransition(rule, previous, record);
     this.status[rule.id] = record;
   }

@@ -52,19 +52,20 @@ test('envia varias vezes e nao explode se o socket falhar', async () => {
   assert.equal(failing.sent, 0);
 });
 
-function executor({ up = false, wolStatus = 'Wake-on: g', reachableSequence = null, now = null, previous = null, bootTimeoutMs = 50 } = {}) {
+function executor({ up = false, wolStatus = 'Wake-on: g', reachableSequence = null, now = null, previous = null, bootTimeoutMs = 50, iface = 'enp7s0', mac = MAC, carrier = '1' } = {}) {
   const calls = [];
   const reachability = reachableSequence ? [...reachableSequence] : null;
   const instance = new AiNodePowerActionExecutor({
     host: 'ai-node',
     address: '192.168.18.150',
-    mac: MAC,
+    mac,
     iface: 'enp8s0',
     broadcast: '192.168.18.255',
     ssh: async (command) => {
       calls.push(command);
-      if (command.includes('ethtool enp8s0') && !command.includes('-s')) {
-        return `Settings for enp8s0:\n\tSupports Wake-on: pumbg\n\t${wolStatus}\n`;
+      // O executor descobre a placa pela rota ate o proprio endereco e arma nela.
+      if (command.includes('ip -o addr show')) {
+        return `NIC dev=${iface} mac=${mac} wake=${wolStatus.replace('Wake-on: ', '')} carrier=${carrier}\n`;
       }
       return '';
     },
@@ -89,7 +90,9 @@ test('desligar arma o Wake-on-LAN e confirma que o host caiu', async () => {
   assert.equal(result.changed, true);
   assert.equal(result.applied, true);
   assert.match(result.detail, /Wake-on-LAN armado/);
-  assert.ok(calls.some((command) => command.includes('ethtool -s enp8s0 wol g')), 'armou antes de desligar');
+  assert.ok(calls.some((command) => command.includes('ip -o addr show')),
+    'descobriu a placa pela rota antes de armar');
+  assert.ok(calls.some((command) => command.includes('ethtool -s "$dev" wol g')), 'armou antes de desligar');
   assert.ok(calls.some((command) => command.includes('systemctl poweroff')));
 });
 
@@ -129,7 +132,7 @@ test('religar quando ja esta ligado nao manda pacote, mas rearma o WOL', async (
   assert.equal(result.changed, false);
   assert.equal(result.waking, false);
   assert.match(result.detail, /ja estava ligado/);
-  assert.ok(calls.some((command) => command.includes('ethtool -s enp8s0 wol g')),
+  assert.ok(calls.some((command) => command.includes('ethtool -s "$dev" wol g')),
     'armar so no poweroff deixava a maquina sem volta quando desligada por fora');
 });
 
@@ -186,4 +189,51 @@ test('armamento bem-sucedido nao polui o texto', async () => {
   const result = await instance.apply('inactive', null, { previous: {} });
   assert.doesNotMatch(result.detail, /ATENCAO/);
   assert.match(result.detail, /WOL rearmado/);
+});
+
+test('descobre a placa com cabo e usa o MAC dela, nao o configurado', async () => {
+  const { instance, calls } = executor({ up: true, iface: 'enp7s0', mac: '00:e0:27:42:70:5a' });
+  const arm = await instance.apply('inactive', null, { previous: {} });
+  assert.equal(arm.wolIface, 'enp7s0');
+  assert.equal(arm.wolMac, '00:e0:27:42:70:5a', 'o MAC vem do NIC com link, nao do arquivo de config');
+  const script = calls.find((command) => command.includes('ip -o addr show'));
+  assert.ok(script, 'descobriu a placa pela rota ate o proprio endereco');
+  assert.ok(!script.includes("'enp7s0'"), 'a placa nao e chumbada no comando');
+  assert.match(arm.detail, /enp7s0/);
+});
+
+test('MAC descoberto sobrevive no registro e dispensa SSH para religar', async () => {
+  const { instance, calls } = executor({ up: false, iface: 'enp7s0', mac: '00:e0:27:42:70:5a' });
+  const result = await instance.apply('inactive', null, {
+    previous: { wolMac: '00:e0:27:42:70:5a', wolIface: 'enp7s0' },
+  });
+  assert.equal(result.wolMac, '00:e0:27:42:70:5a');
+  assert.match(result.detail, /00:e0:27:42:70:5a/);
+  assert.equal(calls.length, 0, 'maquina desligada: nenhum SSH, so o pacote');
+});
+
+test('placa sem carrier nao conta como WOL armado', async () => {
+  const { instance } = executor({ up: true, wolStatus: 'Wake-on: g', carrier: '0' });
+  const result = await instance.apply('inactive', null, { previous: {} });
+  assert.match(result.detail, /Wake-on-LAN nao confirmado/,
+    'Wake-on: g num NIC sem cabo foi exatamente o que escondeu o bug');
+});
+
+test('desligamento feito pela propria regra nao se disfarca de desligamento externo', async () => {
+  const { instance } = executor({ up: false });
+  const result = await instance.apply('active', null, {
+    previous: { owned: true, mode: 'active', wolIface: 'enp7s0', wolMac: '00:e0:27:42:70:5a' },
+  });
+  assert.equal(result.owned, true);
+  assert.equal(result.adopted, false);
+  assert.match(result.detail, /desligado por esta regra/);
+  assert.doesNotMatch(result.detail, /fora da automacao/);
+});
+
+test('desligamento externo continua sendo reportado como externo', async () => {
+  const { instance } = executor({ up: false });
+  const result = await instance.apply('active', null, { previous: { owned: false, mode: 'inactive' } });
+  assert.equal(result.owned, false);
+  assert.equal(result.adopted, true);
+  assert.match(result.detail, /fora da automacao/);
 });

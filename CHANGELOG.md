@@ -3,6 +3,57 @@
 Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/)
 e versionamento [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.6.3] — 2026-11-19
+
+### A causa raiz do "não religa": era a placa de rede errada
+
+Medido na máquina, com o host de pé:
+
+| Interface | Carrier | Endereço | MAC | `Wake-on` |
+| --- | --- | --- | --- | --- |
+| `enp7s0` | **1 (cabo)** | **192.168.18.150** | **00:e0:27:42:70:5a** | `d` → armado para `g` |
+| `enp8s0` | 0 (sem cabo) | — | 00:e0:27:42:70:5b | `g` |
+
+O código armava o WOL e mandava o pacote em **`enp8s0` / `…70:5b`** — a placa **sem
+cabo**. `ethtool` respondia `Wake-on: g`, a confirmação passava, o desligamento era
+liberado… e nenhum pacote podia chegar: o PHY daquela placa não tem link. Trocado o cabo
+para a outra placa em algum momento, o `AINODE_IFACE`/`AINODE_MAC` fixos viraram uma
+armadilha silenciosa.
+
+**Provado nos dois sentidos:** com o MAC `…70:5a` e o armamento em `enp7s0` a máquina
+subiu **62 s** depois do pacote; e o ciclo completo pela automação (desligar pela regra →
+religar pela regra) subiu **57 s** depois do `Wake-on-LAN enviado (3x para 00:e0:27:42:70:5a)`.
+
+### Corrigido
+
+- **A placa e o MAC são descobertos, não configurados.** Antes de armar, o executor lê em
+  qual interface está o endereço que o painel usa (`ip -o addr show`, casando o IP), cai
+  para a rota default se preciso, lê o MAC em `/sys/class/net/<dev>/address`, arma o WOL
+  nela e confirma `Wake-on: g` **com carrier**. `AINODE_IFACE`/`AINODE_MAC` passam a ser
+  apenas fallback (painel reiniciado com a máquina já desligada) e o default foi corrigido
+  para `enp7s0` / `…70:5a`.
+  - Armadilha registrada: `ip route get <próprio IP>` responde `dev lo` (tabela local) —
+    por isso o casamento é pelo endereço, não pela rota.
+- **Placa sem carrier não conta como armada.** `Wake-on: g` com `carrier=0` é justamente o
+  estado que escondeu o bug por dias; agora reprova e o card avisa.
+- **A placa/MAC descobertos ficam no registro** (`wolIface`/`wolMac`), então religar
+  funciona sem SSH e sobrevive a um restart do painel com a máquina desligada.
+- **Desligamento feito pela própria regra não se disfarça de externo.** No ciclo seguinte
+  o texto era `ai-node ja estava desligado (fora da automacao)` logo depois de a regra ter
+  desligado — informação falsa. Com `owned` no registro, agora diz
+  `ai-node desligado por esta regra`.
+- `automation.log` passa a registrar a descoberta e cada pacote:
+  `ai-node: WOL armado em enp7s0 (00:e0:27:42:70:5a) · carrier=1 · wake=g` e
+  `ai-node: Wake-on-LAN enviado (3x) para 00:e0:27:42:70:5a em 192.168.18.255:9`.
+
+### Validado no hardware
+
+- `enp8s0` mantém `Wake-on: g` ao ser derrubada e levantada (`ip link set down/up`) — logo
+  o driver `r8169` não limpa o armamento no shutdown: **não** é preciso hook de poweroff.
+- desligar pela regra (`activateBelow` forçado) → máquina caiu em ~20 s;
+- religar pela regra → `WOL enviado` e host de pé em 57 s, com as regras dependentes
+  (`gate`, mineração do ai-node) em `Bloqueada` durante a campanha, como esperado.
+
 ## [1.6.2] — 2026-11-19
 
 ### Corrigido
