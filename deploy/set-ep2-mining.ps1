@@ -6,37 +6,76 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $Base = 'D:\Monero\xmrig'
+$Exe = Join-Path $Base 'xmrig.exe'
 $ThreadsFile = Join-Path $Base 'automation-threads.txt'
 $TaskName = 'MoneroMining'
-$pattern = [regex]::Escape("--threads=$Threads") + '(\s|$)'
 
 function Get-Miner {
-    Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -eq 'xmrig.exe' -and $_.CommandLine -like "*$Base*" }
+    Get-CimInstance Win32_Process -Filter "Name='xmrig.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -like "*$Base*" }
+}
+
+function Get-MinerThreads {
+    $cmd = (Get-Miner | Select-Object -First 1).CommandLine
+    if (-not $cmd) { return $null }
+    if ($cmd -match '--threads=(\d+)') { return [int]$Matches[1] }
+    return $null
+}
+
+# Espera o minerador rodar com a contagem pedida. Devolve $true quando converge.
+function Wait-MinerThreads([int]$wanted, [int]$seconds) {
+    for ($i = 0; $i -lt ($seconds * 2); $i++) {
+        if ((Get-MinerThreads) -eq $wanted) { return $true }
+        Start-Sleep -Milliseconds 500
+    }
+    return ((Get-MinerThreads) -eq $wanted)
+}
+
+if (-not (Test-Path $Exe)) {
+    Write-Error "xmrig.exe nao encontrado em $Exe"
+    exit 1
 }
 
 Set-Content -Path $ThreadsFile -Value $Threads -NoNewline
 
-# Reinicia sempre. A linha de comando pode ja dizer --threads=N e o XMRig estar
-# rodando com outro perfil (o config tem hot reload), entao quem decide se precisa
-# reiniciar e o chamador, que consulta as threads reais pela API /2/backends.
-Stop-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+# O launcher (start-xmrig.ps1) tem o arquivo como fonte de verdade e rele a cada 5 s:
+# nao e preciso reiniciar a tarefa — reiniciar custa ~10 s de mineracao perdida e deixa
+# o supervisor anterior matando o minerador novo ("TAREFA PARADA (supervisor orfao)").
+if (Wait-MinerThreads $Threads 20) {
+    Write-Output 'restarted=false cmdline_ok=true source=file'
+    exit 0
+}
+
+# Nao convergiu. Duas causas possiveis: a tarefa esta parada, ou o launcher instalado e
+# antigo (tinha o numero de threads fixo no codigo e ignorava este arquivo — foi
+# exatamente o que quebrou a reducao em 28/11). Reinicia a tarefa uma vez e verifica.
+$antes = Get-MinerThreads
+if ($null -eq $antes) { $antes = 'nenhum minerador' }
+Write-Output ("launcher nao reagiu ao arquivo (threads atuais: {0}) - reiniciando a tarefa" -f $antes)
+
+Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
 for ($i = 0; $i -lt 20; $i++) {
     if (-not (Get-Miner)) { break }
     Start-Sleep -Milliseconds 500
 }
-
 foreach ($process in (Get-Miner)) {
     Stop-Process -Id $process.ProcessId -Force -ErrorAction SilentlyContinue
 }
-
 Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop
 
-$verified = $false
-for ($i = 0; $i -lt 30; $i++) {
-    Start-Sleep -Milliseconds 500
-    if (Get-Miner | Where-Object { $_.CommandLine -match $pattern }) { $verified = $true; break }
+# XMRig aparece na lista de processos poucos segundos depois do start; 25 s cobre um
+# boot lento sem esticar o caminho de falha (cada segundo aqui e mineracao parada).
+if (Wait-MinerThreads $Threads 25) {
+    Write-Output 'restarted=true cmdline_ok=true source=task'
+    exit 0
 }
 
-Write-Output ("restarted=true cmdline_ok={0}" -f $verified.ToString().ToLower())
-if (-not $verified) { exit 1 }
+$atual = Get-MinerThreads
+if ($null -eq $atual) {
+    $msg = 'xmrig nao esta rodando apos reiniciar a tarefa {0} (esperado --threads={1})' -f $TaskName, $Threads
+} else {
+    $msg = ('launcher nao aplica --threads={0} (atual: {1}). O start-xmrig.ps1 instalado e antigo: ' +
+        'rode deploy\install-ep2-launcher.ps1 para instalar a versao que le automation-threads.txt') -f $Threads, $atual
+}
+Write-Error $msg
+exit 1

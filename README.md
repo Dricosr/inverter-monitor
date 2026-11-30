@@ -501,14 +501,47 @@ reaplicava `retomar` logo depois de uma pausa manual.
 
 ### EP2: threads reais, não linha de comando
 
-A redução reinicia o XMRig com `--threads=N` e depois **confirma** o resultado em
-`GET /2/backends` (o `/2/summary` traz `threads: null`). Se outro ator mudar o perfil, a
-diferença é corrigida no ciclo seguinte.
+A redução **escreve o alvo** em `D:\Monero\xmrig\automation-threads.txt` e depois
+**confirma** o resultado em `GET /2/backends` (o `/2/summary` traz `threads: null`). Se
+outro ator mudar o perfil, a diferença é corrigida no ciclo seguinte.
 
-> ⚠️ O `config.json` do XMRig da EP2 precisa de **`"watch": false`**. Com `watch: true`
-> ele recarregava o arquivo sozinho e voltava ao perfil automático (30 threads), anulando
-> a redução mesmo com `--threads=3`. Durante a inicialização o backend publica threads
-> parciais e sem `profile`, e o executor ignora essa leitura.
+O contrato atravessa dois repositórios e é fácil de quebrar:
+
+| Peça | Onde vive | Papel |
+| --- | --- | --- |
+| `deploy\set-ep2-mining.ps1` | **este repo** | escreve o número em `automation-threads.txt` e espera convergir |
+| `deploy\ep2\start-xmrig.ps1` | **este repo** (instalado em `D:\Monero\xmrig`) | **lê** o arquivo e mantém `--threads=N` |
+| `automation-threads.txt` | `D:\Monero\xmrig` | fonte de verdade entre os dois |
+
+```powershell
+pwsh -File deploy\install-ep2-launcher.ps1             # instala/atualiza o launcher
+pwsh -File deploy\install-ep2-launcher.ps1 -CheckOnly  # só compara (exit 2 = divergente)
+```
+
+> ⚠️ **Armadilha real (28/11/2026).** O `start-xmrig.ps1` vivia **só** em `D:\Monero\xmrig`
+> e foi substituído por uma versão com `$Threads = 30` **fixo no código**. O painel
+> continuou escrevendo `automation-threads.txt`, o minerador continuou subindo com 30
+> threads, e a redução por bateria ficou **2 dias sem efeito** — com a regra em `Falha` e o
+> XMRig sendo reiniciado a cada 2 minutos. Por isso o launcher agora é versionado em
+> `deploy\ep2` e `set-ep2-mining.ps1` **falha com mensagem explícita** (nomeando o
+> instalador) quando o arquivo não é respeitado.
+
+Detalhes que importam:
+
+- **Reiniciar a tarefa não é preciso.** O launcher relê o arquivo a cada 5 s e reinicia o
+  XMRig sozinho (~6 s). Matar a tarefa custa ~10 s de mineração e deixa o supervisor
+  anterior matando o minerador novo (`TAREFA PARADA (supervisor orfao)`). O script só
+  reinicia a tarefa como **fallback**, quando o arquivo não converge em 20 s.
+- O `config.json` do XMRig da EP2 precisa de **`"watch": false`**. Com `watch: true` ele
+  recarregava o arquivo sozinho e voltava ao perfil automático (30 threads), anulando a
+  redução mesmo com `--threads=3`.
+- Durante a inicialização o backend publica threads parciais e sem `profile`, e o executor
+  ignora essa leitura. Se a API estiver fora do ar (XMRig subindo), o executor espera até
+  15 s antes de agir — antes ele chamava o script de deploy no escuro e reiniciava o
+  minerador no meio da subida.
+- Erro do script aparece no painel com a causa real (`launcher nao aplica --threads=9
+  (atual: 30) ...`), não com `Command failed: powershell.exe ...`.
+
 
 ### Verificação manual
 
@@ -990,7 +1023,8 @@ inverter-monitor/
 │  ├─ services/          integrações e executores de ação (services/automation/)
 │  └─ routes/            API do painel
 ├─ public/               HTML, CSS, JS e ícone do painel
-├─ deploy/               tarefas agendadas e script de threads do XMRig
+├─ deploy/               tarefas agendadas, script de threads do XMRig
+│  └─ ep2/               launcher do XMRig (fonte de verdade de --threads)
 ├─ scripts/watchdog.ps1  reinicia o coletor se a porta 8080 cair ou o snapshot parar
 ├─ examples/             saída real, uso como biblioteca, PowerShell e dump de mapas
 ├─ tests/                parsers e poll (Python) e automação (Node)
@@ -1046,6 +1080,9 @@ executores falsos, sem tocar no Gate, no SSH ou no XMRig.
 | Tempo desde a leitura parecia dobrar | Era o carimbo do início do ciclo | Corrigido na 1.3.1: o `timestamp` marca o fim do ciclo |
 | Temperatura `—` | Modelo não expõe aquele sensor | Esperado; o tooltip da métrica explica |
 | EP2 volta às threads máximas sozinha | `"watch": true` no `config.json` do XMRig | Use `"watch": false` |
+| Regra da EP2 em `Falha` com `launcher nao aplica --threads=N (atual: 30)` | O `start-xmrig.ps1` instalado é antigo e ignora `automation-threads.txt` | `pwsh -File deploy\install-ep2-launcher.ps1` (instala a versão versionada no repo) |
+| EP2 em `Falha` com `XMRig nao responde na API ...:18092` | O minerador está parado ou a porta está ocupada | `Get-ScheduledTask MoneroMining` e `Invoke-RestMethod http://127.0.0.1:18092/2/summary` |
+| XMRig reiniciado a cada ~2 min sem motivo | Era a automação tentando reduzir e falhando em laço (backoff de 120 s) | Corrigido na 1.6.4; veja `data\automation.log` e `D:\Monero\xmrig\logs\starter.log` |
 | Regra em `Conflito` | A pausa do Gate foi criada por outra origem | A automação não desfaz pausa alheia; libere manualmente |
 | Firewall do Windows pedindo liberação | Conexão de **entrada** na 8899 | Permita para rede privada |
 | `NAK` / valores de `QPIGS` deslocados | CRC errado | Use `pi30()` do módulo — o init do CRC é `0x0000` |

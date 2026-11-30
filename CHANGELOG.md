@@ -3,6 +3,68 @@
 Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/)
 e versionamento [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.6.4] — 2026-11-30
+
+### A redução da EP2 não funcionava — e o motivo estava fora do repositório
+
+Sintoma: regra `ep2-mining-low-battery` em `Falha`, SOC em 33 %, e o XMRig reiniciado a
+cada ~2 minutos. O erro no painel era só isto:
+
+```
+Command failed: powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden
+-File D:\inverter-monitor\deploy\set-ep2-mining.ps1 -Threads 9
+```
+
+Reproduzido à mão, a causa apareceu: `restarted=true cmdline_ok=false`. A linha de
+comando do minerador continuava `--threads=30`, e o `starter.log` confirmava:
+
+```
+[2026-11-28T10:29:00] xmrig iniciado (PID 19532) threads=9     <- funcionava
+[2026-11-28T12:10:52] xmrig iniciado (PID 16320) threads=30    <- passou a ignorar o arquivo
+```
+
+O contrato de threads atravessa dois lugares: o painel **escreve**
+`automation-threads.txt`; quem **lê** esse arquivo é o `start-xmrig.ps1`, que vivia apenas
+em `D:\Monero\xmrig` — **fora do Git**. Em 28/11 às 12:00 ele foi substituído (junto com
+`config.json` e o `.vbs`, todos com o mesmo timestamp) por uma versão com
+`$Threads = 30` **fixo no código**. O painel continuou escrevendo o arquivo, o minerador
+continuou subindo com 30 threads, e a redução por bateria ficou **2 dias** sem efeito.
+
+O laço de 2 minutos era consequência: o executor detectava a divergência, chamava o
+script, o script reiniciava a tarefa e reprovava na verificação; a regra ia para `Falha`
+com backoff de 120 s, e o ciclo recomeçava — matando a mineração a cada tentativa.
+
+### Corrigido
+
+- **O launcher agora é versionado** em [`deploy/ep2/`](deploy/ep2): `start-xmrig.ps1` (lê
+  `automation-threads.txt`, valida 1..40, padrão 30) e `start-xmrig-hidden.vbs`. O
+  `install-ep2-launcher.ps1` instala/atualiza comparando SHA-256 e aceita `-CheckOnly`
+  (exit 2 = divergente), então drift deixa de ser invisível.
+- **`set-ep2-mining.ps1` não reinicia a tarefa quando não precisa.** O launcher relê o
+  arquivo a cada 5 s e reinicia o XMRig sozinho (~6 s); matar a tarefa custava ~10 s de
+  mineração e provocava `TAREFA PARADA (supervisor orfao)` matando o minerador novo. O
+  reinício da tarefa virou **fallback**, só quando o arquivo não converge em 20 s.
+- **O erro do script deixou de ser engolido.** `execFile` joga a causa em `stderr` e o
+  executor mostrava só `Command failed`. Agora `describeScriptError()` filtra o ruído do
+  PowerShell (`+ CategoryInfo`, `FullyQualifiedErrorId`) e leva a mensagem real ao painel
+  e ao `automation.log`: `launcher nao aplica --threads=9 (atual: 30). O start-xmrig.ps1
+  instalado e antigo: rode deploy\install-ep2-launcher.ps1`.
+- **API fora do ar não reinicia mais o minerador no escuro.** Durante a subida do XMRig a
+  API `:18092` fica fora; o executor esperava nada e chamava o script, reiniciando o
+  minerador em cima da própria subida. Agora espera até 15 s pela API e falha com
+  `XMRig nao responde na API ...:18092` se não voltar. A confirmação de threads subiu de
+  20 s para 45 s (o launcher tem janela de 5 s + init do XMRig).
+
+### Validado no hardware
+
+| Medida | Resultado |
+| --- | --- |
+| `set-ep2-mining.ps1 -Threads 30` com o launcher novo | `restarted=false cmdline_ok=true source=file`, **6,3 s**, sem reiniciar a tarefa |
+| Automação reduzindo por SOC (33 % < 40 %) | `aplicada · 9 threads aplicadas`; `starter.log`: `threads-alvo mudou 30 -> 9` |
+| Estado final | `outcome=alinhada applied=True · 9 threads confirmadas`, `xmrig --threads=9` |
+
+101 testes Node + 84 Python verdes.
+
 ## [1.6.3] — 2026-11-19
 
 ### A causa raiz do "não religa": era a placa de rede errada
