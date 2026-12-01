@@ -84,6 +84,15 @@ export class AutomationService {
     return this.status;
   }
 
+  /**
+   * Hosts que esta automacao desligou (e que, portanto, estao fora para as regras que
+   * vivem neles). Exposto no painel para o operador ver a causa do `Bloqueada`.
+   */
+  async getHosts() {
+    await this.#hydrate();
+    return this.hosts;
+  }
+
   async tick() {
     if (!this.enabled || this.running) return;
     this.running = true;
@@ -139,6 +148,16 @@ export class AutomationService {
     }
 
     const soc = reading.soc;
+    const host = this.actionHosts[rule.action];
+
+    // Host desligado por outra regra: nao e falha, e consequencia — e nada do que esta
+    // regra faz tem como dar certo com a maquina fora do ar.
+    // Esta checagem precisa vir ANTES da janela de confirmacao: com `confirmSeconds > 0`
+    // a regra ficava em "Confirmando" para sempre enquanto o ai-node estava desligado
+    // (a janela reabria a cada ciclo e nunca chegava a agir nem era cancelada).
+    const blocked = this.#hostBlocked(rule, host, soc, previous);
+    if (blocked) return this.#record(rule, blocked);
+
     const activateBelow = Number(rule.activateBelow);
     const resumeAbove = Number(rule.resumeAbove);
     let target;
@@ -198,23 +217,7 @@ export class AutomationService {
     // Host desligado por outra regra: nao e falha, e consequencia. Tentar de novo
     // gastaria SSH/HTTP para nada e pintaria a tela de vermelho com a maquina
     // desligada de proposito.
-    const host = this.actionHosts[rule.action];
-    if (host && rule.action !== 'ainode_power_off' && this.hosts[host]?.down) {
-      const by = this.hosts[host].byName ?? this.hosts[host].byRule ?? 'outra regra';
-      return this.#record(rule, {
-        mode: previous.mode ?? 'indeterminado',
-        soc,
-        pending: null,
-        action: {
-          changed: false,
-          applied: previous.applied === true,
-          owned: previous.owned === true,
-          pausedAt: previous.pausedAt ?? null,
-          detail: `${host} desligado pela regra "${by}"`,
-        },
-        outcome: 'bloqueada',
-      });
-    }
+    // (a checagem normal acontece no inicio de #applyRule, antes da confirmacao)
 
     // Falhou antes? Espera o backoff em vez de martelar o alvo a cada ciclo.
     const backoff = this.#backoffRemaining(previous);
@@ -317,6 +320,34 @@ export class AutomationService {
     }
   }
 
+  /**
+   * Registro de "nao ha o que fazer: o host da acao esta fora".
+   *
+   * Devolve `null` quando o host esta de pe (ou quando a acao e a que desliga o host —
+   * ela e justamente quem manda nele). Quem chama usa o retorno direto em `#record`.
+   */
+  #hostBlocked(rule, host, soc, previous) {
+    if (!host || rule.action === 'ainode_power_off') return null;
+    const state = this.hosts[host];
+    if (!state?.down) return null;
+    const by = state.byName ?? state.byRule ?? 'outra regra';
+    return {
+      mode: previous.mode ?? 'indeterminado',
+      soc,
+      pending: null,
+      action: {
+        changed: false,
+        applied: previous.applied === true,
+        owned: previous.owned === true,
+        pausedAt: previous.pausedAt ?? null,
+        detail: state.waking
+          ? `${host} ainda desligado (religando pela regra "${by}") · nada a fazer ate voltar`
+          : `${host} desligado pela regra "${by}" · nada a fazer ate voltar`,
+      },
+      outcome: 'bloqueada',
+    };
+  }
+
   #backoffRemaining(record) {
     if (!record?.failedAt || !this.errorBackoffSeconds) return 0;
     const failedAt = Date.parse(record.failedAt);
@@ -354,6 +385,21 @@ export class AutomationService {
   async #release(record, rule) {
     const executor = this.executors[record.action];
     if (!executor) return;
+    const host = this.actionHosts[record.action];
+    // Host fora do ar: nao existe o que liberar (o Gate mora na maquina desligada).
+    // Tentar produziria um erro vermelho numa regra que o operador acabou de desligar.
+    if (host && record.action !== 'ainode_power_off' && this.hosts[host]?.down) {
+      record.mode = 'inactive';
+      record.soc = null;
+      record.applied = false;
+      record.pausedAt = null;
+      record.pending = null;
+      record.detail = { changed: false, detail: `${host} desligado: nada a liberar ate ele voltar` };
+      record.outcome = 'liberada';
+      record.updatedAt = new Date().toISOString();
+      this.#log(`${record.ruleId}: liberada sem rede (${host} desligado)`);
+      return;
+    }
     try {
       const action = await executor.apply('inactive', rule?.desiredIntensity ?? null, { previous: record });
       // Liberar a acao de energia religa o host: as regras dependentes voltam a valer.

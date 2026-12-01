@@ -793,3 +793,114 @@ test('host em campanha de wake continua bloqueando as regras dependentes', async
   assert.equal(status['r-power'].outcome, 'religando');
   assert.equal(status['r-mining'].outcome, 'bloqueada');
 });
+
+// --- Host fora: nao ha o que fazer, e isso nao e "confirmando" -------------------
+
+function hostsDown(extra = {}) {
+  return { actions: {}, hosts: { 'ai-node': { down: true, byName: 'Desligar o ai-node com bateria baixa', ...extra } } };
+}
+
+test('host desligado nao deixa a regra presa em Confirmando', async () => {
+  const mining = new FakeExecutor();
+  const { service } = await buildService({
+    rules: [miningRule({ activateBelow: 50, resumeAbove: 60, confirmSeconds: 60 })],
+    devices: deviceWith(31),
+    executors: { ainode_mining_reduce: mining },
+    actionHosts: { ainode_mining_reduce: 'ai-node' },
+    state: hostsDown(),
+  });
+
+  await service.tick();
+  await service.tick();
+
+  const status = (await service.getStatus())['r-mining'];
+  assert.equal(status.outcome, 'bloqueada', 'maquina fora do ar: nao existe gatilho para confirmar');
+  assert.equal(status.pending, null, 'nao guarda janela de confirmacao');
+  assert.equal(mining.calls.length, 0, 'nao gasta HTTP no Gate de uma maquina desligada');
+  assert.match(status.detail.detail, /nada a fazer ate voltar/);
+});
+
+test('pausar a fila do Gate tambem fica bloqueada com o ai-node fora', async () => {
+  const gate = new FakeExecutor();
+  const { service } = await buildService({
+    rules: [gateRule({ activateBelow: 60, resumeAbove: 70, confirmSeconds: 30 })],
+    devices: deviceWith(31),
+    executors: { gate_pause: gate },
+    actionHosts: { gate_pause: 'ai-node' },
+    state: hostsDown(),
+  });
+
+  await service.tick();
+
+  const status = (await service.getStatus())['r-gate'];
+  assert.equal(status.outcome, 'bloqueada', 'o Gate roda no ai-node: sem ele nao ha fila a pausar');
+  assert.equal(status.pending, null);
+  assert.equal(gate.calls.length, 0);
+});
+
+test('campanha de wake e reportada como ainda desligado, nao como acao possivel', async () => {
+  const mining = new FakeExecutor();
+  const { service } = await buildService({
+    rules: [miningRule({ activateBelow: 50, resumeAbove: 60, confirmSeconds: 60 })],
+    devices: deviceWith(31),
+    executors: { ainode_mining_reduce: mining },
+    actionHosts: { ainode_mining_reduce: 'ai-node' },
+    state: hostsDown({ waking: true }),
+  });
+
+  await service.tick();
+  const status = (await service.getStatus())['r-mining'];
+  assert.equal(status.outcome, 'bloqueada');
+  assert.match(status.detail.detail, /religando/);
+});
+
+test('quando o host volta, a regra sai do bloqueio e a confirmacao recomeca', async () => {
+  const power = new FakeExecutor();
+  const mining = new FakeExecutor();
+  const { service, setDevices } = await buildService({
+    rules: [
+      powerRule({ activateBelow: 35, resumeAbove: 60, confirmSeconds: 0 }),
+      miningRule({ activateBelow: 50, resumeAbove: 60, confirmSeconds: 60 }),
+    ],
+    devices: deviceWith(31),
+    executors: { ainode_power_off: power, ainode_mining_reduce: mining },
+    actionHosts: { ainode_power_off: 'ai-node', ainode_mining_reduce: 'ai-node' },
+    state: hostsDown(),
+  });
+
+  await service.tick();
+  assert.equal((await service.getStatus())['r-mining'].outcome, 'bloqueada');
+
+  setDevices(deviceWith(70));
+  await service.tick();
+
+  const status = (await service.getStatus())['r-mining'];
+  assert.notEqual(status.outcome, 'bloqueada', 'host de pe: a regra volta a valer');
+  assert.equal(mining.calls.length, 0, 'SOC acima do limiar: so a liberacao entra na janela');
+  assert.ok(status.pending, 'a confirmacao da liberacao comeca do zero');
+});
+
+test('desabilitar uma regra bloqueada nao tenta falar com o Gate desligado', async () => {
+  const mining = new FakeExecutor();
+  const { service, setRules } = await buildService({
+    rules: [miningRule({ activateBelow: 50, resumeAbove: 60, confirmSeconds: 60 })],
+    devices: deviceWith(31),
+    executors: { ainode_mining_reduce: mining },
+    actionHosts: { ainode_mining_reduce: 'ai-node' },
+    state: {
+      actions: {
+        'r-mining': { ruleId: 'r-mining', action: 'ainode_mining_reduce', mode: 'active', applied: true, outcome: 'bloqueada' },
+      },
+      hosts: { 'ai-node': { down: true, byName: 'Desligar o ai-node com bateria baixa' } },
+    },
+  });
+
+  setRules([miningRule({ enabled: false })]);
+  await service.tick();
+
+  assert.equal(mining.calls.length, 0, 'o Gate esta dentro da maquina desligada');
+  const status = (await service.getStatus())['r-mining'];
+  assert.equal(status.outcome, 'liberada');
+  assert.equal(status.applied, false);
+  assert.match(status.detail.detail, /nada a liberar ate ele voltar/);
+});

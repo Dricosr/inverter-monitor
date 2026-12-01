@@ -464,7 +464,7 @@ O executor roda a cada 10 s (`DASHBOARD_POLL_MS`) e segue sempre o mesmo contrat
 | SOC entre os dois limites | **mantém** o alvo só se a ação já estiver aplicada; se nada foi aplicado, não começa nada |
 | SOC acima de `resumeAbove` | libera (retoma/restaura o máximo/religa) |
 | SOC indisponível, **do cache** ou de snapshot velho | não mexe em nada, cancela a confirmação e mantém o estado aplicado |
-| host desligado por outra regra (ex.: ai-node) | fica `Bloqueada` — consequência, não falha: nada é tentado e o chip não conta como erro |
+| host desligado por outra regra (ex.: ai-node) | fica `Bloqueada` **antes** de qualquer janela de confirmação — consequência, não falha: nada é tentado e o chip não conta como erro |
 | regra desabilitada ou excluída | libera o recurso que ela havia aplicado |
 | ação já está no estado desejado | não repete o comando (idempotente) |
 | o comando falhou | registra `Falha` naquela regra, com backoff, sem interromper as outras |
@@ -1067,7 +1067,8 @@ executores falsos, sem tocar no Gate, no SSH ou no XMRig.
 | `.106` marcado `offline` sem motivo | NAK ou resposta vazia no ASCII eram tratados como falha | Corrigido na 1.3.2: NAK/vazio são repetidos e o 0925 sozinho mantém o inversor online |
 | Valor em cinza com `sem atualização há N s` | O campo não veio neste ciclo e está sendo reaproveitado | Esperado — é o último valor válido; a próxima leitura boa volta a deixá-lo branco |
 | Nota com idade grande que não diminui | O campo não volta a ser lido (registrador instável) | Veja `cache.fields` em `/status`; a idade é contada desde a última leitura real daquele campo |
-| Regra em `Bloqueada` | O host da ação foi desligado por outra regra | Esperado — volta a agir quando o host religar |
+| Regra em `Bloqueada` | O host da ação foi desligado por outra regra | Esperado — nada é tentado e a regra volta a agir quando o host religar |
+| Regra ficou em **`Confirmando`** com o ai-node desligado | A checagem de host vinha *depois* da janela de confirmação: com `confirmSeconds > 0` a janela reabria a cada ciclo e nunca agia nem era cancelada | Corrigido na 1.6.5: o host é checado antes da confirmação. Hoje mostra `Bloqueada · nada a fazer ate voltar` |
 | Regra em **`Religando`** por minutos | A campanha de WOL está ativa: pacote a cada 60 s, desiste em 180 s | Se repetir, o NIC não está acordando — veja os dois itens abaixo |
 | `Wake-on-LAN enviado mas o ai-node nao voltou em 180s` | O pacote sai (medido: 6 rodadas, 2 MACs, portas 9 e 7, broadcast dirigido e limitado, sem erro de socket) mas o host não aparece | A placa perdeu o armamento — típico de desligamento **por fora** da automação ou de falta de energia. Ligue no botão e confira na BIOS: *Wake on LAN* / *ErP* desligado |
 | `ai-node ja estava desligado (fora da automacao)` | A máquina já estava fora quando a regra mandou desligar | A automação **não assume a posse** desse desligamento e não consegue garantir o WOL dele |

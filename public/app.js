@@ -209,8 +209,16 @@ function renderStatusChips(dashboard) {
   const actions = Object.values(dashboard.execution?.actions ?? {});
   const failures = actions.filter((action) => action.outcome === 'erro').length;
   const conflicts = actions.filter((action) => action.outcome === 'conflito').length;
+  // Host fora do ar: nada a fazer ali, e isso nao e falha — mas e bom estar visivel.
+  const hosts = Object.values(dashboard.execution?.hosts ?? {}).filter((host) => host?.down);
+  const blocked = actions.filter((action) => action.outcome === 'bloqueada').length;
   if (failures) chips.push(chip('danger', failures === 1 ? '1 ação falhou' : `${failures} ações falharam`));
   else if (conflicts) chips.push(chip('warn', 'Fila pausada por outro comando'));
+  if (blocked) {
+    const nome = hosts[0]?.waking ? 'religando' : 'desligado';
+    chips.push(chip('muted', `${blocked} ${blocked === 1 ? 'ação bloqueada' : 'ações bloqueadas'}`,
+      `Host ${nome}: ${blocked === 1 ? 'a regra' : 'as regras'} dependente${blocked === 1 ? '' : 's'} nao tem como agir ate ele voltar`));
+  }
 
   elements.chips.innerHTML = chips.join('');
 }
@@ -220,9 +228,11 @@ function renderAutomationCard(dashboard) {
   const activeRules = dashboard.rules.filter((rule) => rule.enabled);
   const failures = Object.values(dashboard.execution?.actions ?? {})
     .filter((action) => action.outcome === 'erro').length;
-  const acting = activeRules.filter(
-    (rule) => dashboard.execution?.actions?.[rule.id]?.mode === 'active',
-  ).length;
+  const acting = activeRules.filter((rule) => {
+    const action = dashboard.execution?.actions?.[rule.id];
+    // Regra bloqueada nao esta atuando: o host dela esta fora e nada foi aplicado agora.
+    return action?.mode === 'active' && action.outcome !== 'bloqueada';
+  }).length;
   const waiting = activeRules.filter((rule) => {
     const source = dashboard.devices.find((device) => device.id === rule.sourceDeviceId);
     return source && source.online === false;

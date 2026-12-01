@@ -138,3 +138,43 @@ test('deriva a URL de refresh a partir da URL de status', async () => {
   assert.equal(service.refreshUrl, 'http://10.0.0.5:8081/refresh');
   await readFile(path.join(dir, 'devices.json'), 'utf8');
 });
+
+test('o painel expoe a lista de hosts desligados para explicar o Bloqueada', async () => {
+  const { dir } = await montarServico();
+  const automacaoFalsa = {
+    getStatus: async () => ({ 'ainode-mining-low-battery': { ruleId: 'ainode-mining-low-battery', mode: 'active', outcome: 'bloqueada' } }),
+    getHosts: async () => ({ 'ai-node': { down: true, waking: false, byName: 'Desligar o ai-node com bateria baixa' } }),
+  };
+  const service = new DashboardService({
+    devicesFile: path.join(dir, 'devices.json'),
+    snapshotFile: path.join(dir, 'latest.json'),
+    dashboardFile: path.join(dir, 'dashboard.json'),
+    collectorUrl: 'http://127.0.0.1:1/status',
+    gateUrl: 'http://127.0.0.1:1',
+    ep2XmrigUrl: 'http://127.0.0.1:1',
+    ep2XmrigConfig: path.join(dir, 'xmrig.json'),
+    ep2XmrigToken: '',
+    automationService: automacaoFalsa,
+  });
+  const original = globalThis.fetch;
+  globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => snapshot });
+  try {
+    const dashboard = await service.getDashboard();
+    assert.equal(dashboard.execution.hosts['ai-node'].down, true);
+    assert.equal(dashboard.execution.hosts['ai-node'].byName, 'Desligar o ai-node com bateria baixa');
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test('sem servico de automacao, execution.hosts e um objeto vazio (nao undefined)', async () => {
+  const { service } = await montarServico();
+  const original = globalThis.fetch;
+  globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => snapshot });
+  try {
+    const dashboard = await service.getDashboard();
+    assert.deepEqual(dashboard.execution.hosts, {});
+  } finally {
+    globalThis.fetch = original;
+  }
+});

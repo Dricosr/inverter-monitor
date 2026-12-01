@@ -72,6 +72,7 @@ export class DashboardService {
         enabled: this.automationEnabled,
         reason: this.automationEnabled ? 'Automacao fisica habilitada' : 'Automacao fisica desativada',
         actions: await this.#executionActions(rules),
+        hosts: await this.#executionHosts(),
       },
       devices,
       rules,
@@ -130,6 +131,11 @@ export class DashboardService {
       rule.id,
       status[rule.id] ?? { state: rule.enabled ? 'aguardando' : 'desabilitada' },
     ]));
+  }
+
+  async #executionHosts() {
+    if (!this.automationService?.getHosts) return {};
+    return this.automationService.getHosts();
   }
 
   #age(timestamp) {

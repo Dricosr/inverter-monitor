@@ -3,6 +3,51 @@
 Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/)
 e versionamento [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.6.5] — 2026-11-30
+
+### A regra dependente ficava em `Confirmando` para sempre com o host desligado
+
+Sintoma: com o ai-node desligado, `Parar mineração do ai-node` (e `Pausar a fila do Gate`,
+que roda no mesmo host) ficavam em **Confirmando**, renovando a janela a cada ciclo e
+nunca saindo disso.
+
+A checagem de host existia — mas vinha **depois** da janela de confirmação:
+
+```
+leitura → alvo → janela de confirmacao (return) → executor → host desligado? → ...
+```
+
+Com `confirmSeconds: 60`, a janela nunca terminava de forma útil: a cada ciclo o alvo era
+`active`, o `pending` era regravado com `since` novo (porque `settled` exige
+`outcome` de ação já aplicada) e a regra voltava para `Confirmando`. O `Bloqueada`, quando
+aparecia, era sobrescrito no ciclo seguinte. Resultado: uma janela eterna de "vou agir daqui
+a 60 s" para uma ação **impossível** — a máquina que hospeda o Gate estava desligada.
+
+### Corrigido
+
+- **Host fora é checado antes da janela de confirmação** (`#hostBlocked`). A regra vai
+  direto para `Bloqueada`, com `pending: null` e o texto
+  `ai-node desligado pela regra "..." · nada a fazer ate voltar`. Durante a campanha de
+  wake o texto diz `religando pela regra "..."` em vez de sugerir que já voltou.
+- **Desabilitar/excluir uma regra bloqueada não tenta falar com o Gate morto.** Antes a
+  liberação chamava o executor, o HTTP falhava e a regra recém-desativada aparecia em
+  `Falha`. Agora ela é liberada localmente (`nada a liberar ate ele voltar`), porque o
+  pedido ao Gate morre junto com a máquina.
+- **`execution.hosts` exposto no painel** (`getHosts()`), com chip novo
+  **`N ações bloqueadas`** e tooltip explicando o host. O contador "N de M regras atuando"
+  deixou de contar regra bloqueada como se estivesse atuando.
+
+### Testes
+
+`host desligado nao deixa a regra presa em Confirmando`,
+`pausar a fila do Gate tambem fica bloqueada com o ai-node fora`,
+`campanha de wake e reportada como ainda desligado`, `quando o host volta, a regra sai do
+bloqueio e a confirmacao recomeca`, `desabilitar uma regra bloqueada nao tenta falar com o
+Gate desligado`, mais dois do payload do painel.
+
+Verificado revertendo a correção: **7 testes** falham (inclusive os antigos de host
+bloqueado, que só passavam porque usavam `confirmSeconds: 0`).
+
 ## [1.6.4] — 2026-11-30
 
 ### A redução da EP2 não funcionava — e o motivo estava fora do repositório
